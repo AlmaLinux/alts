@@ -5,6 +5,7 @@ force_install_pkgs:
   - "systemd-standalone-sysusers"
   - "systemd-standalone-tmpfiles"
   - "libcrypt-nss"
+  - "389-ds-base-tests"
 # Packages that are not modular themselves, but provide a name owned by a
 # modular stream (e.g. percona-server-shared provides mysql-libs, which belongs
 # to mysql:8.0). libdnf applies modular filtering by Provides, so such packages
