@@ -400,6 +400,10 @@ class CeleryConfig(BaseModel):
     # (systemd as PID 1), e.g. almalinux/9-init:9. A task of a platform
     # not listed here fails.
     docker_images: Dict[str, str] = {}
+    # Optional EL8 repository for the tmt fmf backport. DNF expands $basearch
+    # inside the test container. The key defaults to the image's AlmaLinux key.
+    tmt_el8_repository_url: Optional[str] = None
+    tmt_el8_repository_gpgkey: Optional[str] = None
     # tmt tasks install tmt and much more in initial provision
     tmt_provision_timeout: int = 1800  # 30 minutes in seconds
     # Must fit into task_soft_time_limit together with the provision

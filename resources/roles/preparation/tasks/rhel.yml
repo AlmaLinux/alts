@@ -279,17 +279,42 @@
     {{ 'powertools' if ansible_facts.distribution_major_version == '8' else 'crb' }}
   when: tmt_is_needed | bool
 
-- name: Install tmt and beakerlib (tmt tasks)
-  yum:
-    name: "{{ tmt_packages }}"
-    state: present
-    enablerepo: epel
-    lock_timeout: 300
-  register: pkg_mgr_result
-  until: pkg_mgr_retry_done | bool
-  retries: "{{ pkg_mgr_retries }}"
-  delay: "{{ pkg_mgr_retry_delay }}"
+- name: Prepare the tmt tools
   when: tmt_is_needed | bool
+  vars:
+    use_el8_fmf_repository: >-
+      {{ ansible_facts.distribution == 'AlmaLinux'
+         and ansible_facts.distribution_major_version == '8'
+         and (tmt_el8_repository_url | default('', true) | length > 0) }}
+    el8_fmf_repository_id: alts-tmt-el8
+    el8_fmf_gpgkey: >-
+      {{ tmt_el8_repository_gpgkey
+         | default('file:///etc/pki/rpm-gpg/RPM-GPG-KEY-AlmaLinux', true) }}
+  block:
+    - name: Add the EL8 fmf repository disabled by default
+      yum_repository:
+        name: "{{ el8_fmf_repository_id }}"
+        description: ALTS EL8 fmf backport
+        baseurl: "{{ tmt_el8_repository_url }}"
+        enabled: false
+        includepkgs:
+          - python3-fmf
+        gpgcheck: true
+        gpgkey: "{{ ('file://' if el8_fmf_gpgkey.startswith('/') else '') ~ el8_fmf_gpgkey }}"
+      when: use_el8_fmf_repository | bool
+
+    - name: Install tmt and beakerlib (tmt tasks)
+      yum:
+        name: >-
+          {{ tmt_packages + (['python3-fmf >= 1.2.1-3.el8.almalinux.1']
+                             if use_el8_fmf_repository | bool else []) }}
+        state: present
+        enablerepo: "{{ ['epel', el8_fmf_repository_id] if use_el8_fmf_repository | bool else ['epel'] }}"
+        lock_timeout: 300
+      register: pkg_mgr_result
+      until: pkg_mgr_retry_done | bool
+      retries: "{{ pkg_mgr_retries }}"
+      delay: "{{ pkg_mgr_retry_delay }}"
 
 - name: Install packages tests expect from CI machines (tmt tasks)
   command: >-

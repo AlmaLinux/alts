@@ -1,3 +1,4 @@
+import ast
 import re
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -69,6 +70,56 @@ def make_runner(
     if work_dir:
         runner._work_dir = str(work_dir)
     return runner
+
+
+EL8_FMF_REPO = 'https://example.org/ALTS-almalinux-8-$basearch-dr/'
+EL8_FMF_KEY = 'https://example.org/RPM-GPG-KEY-ALTS'
+
+
+@pytest.mark.parametrize(
+    'distro, version, package_tests, repo_url, key, extra_vars',
+    [
+        pytest.param(
+            'almalinux', '8.10', PUBLIC_TESTS, EL8_FMF_REPO, EL8_FMF_KEY,
+            {'tmt_el8_repository_url': EL8_FMF_REPO, 'tmt_el8_repository_gpgkey': EL8_FMF_KEY},
+            id='el8-tmt-custom-key',
+        ),
+        pytest.param(
+            'almalinux', '8', PUBLIC_TESTS, EL8_FMF_REPO, None,
+            {'tmt_el8_repository_url': EL8_FMF_REPO}, id='el8-tmt-default-key',
+        ),
+        pytest.param(
+            'almalinux', '8', PUBLIC_TESTS, None, EL8_FMF_KEY, {}, id='el8-tmt-no-repo',
+        ),
+        pytest.param(
+            'almalinux', '8', None, EL8_FMF_REPO, EL8_FMF_KEY, {}, id='el8-ordinary-task',
+        ),
+        pytest.param(
+            'almalinux', '9', PUBLIC_TESTS, EL8_FMF_REPO, EL8_FMF_KEY, {}, id='el9-tmt',
+        ),
+        pytest.param(
+            'centos', '8', PUBLIC_TESTS, EL8_FMF_REPO, EL8_FMF_KEY, {}, id='non-almalinux',
+        ),
+    ],
+)
+def test_el8_fmf_repository_provision_vars(
+    tmp_path, monkeypatch, distro, version, package_tests, repo_url, key, extra_vars,
+):
+    runner = make_runner(version, package_tests, dist_name=distro, work_dir=tmp_path)
+    monkeypatch.setattr(CONFIG, 'tmt_el8_repository_url', repo_url)
+    monkeypatch.setattr(CONFIG, 'tmt_el8_repository_gpgkey', key)
+    commands = []
+
+    def run(args, **kwargs):
+        commands.append(args)
+        return 0, '', ''
+
+    monkeypatch.setattr(runner, 'run_ansible_command', run)
+    assert runner.initial_provision()[0] == 0
+    (args,) = commands
+    variables = ast.literal_eval(args[args.index('-e') + 1])
+    assert {k: v for k, v in variables.items() if k.startswith('tmt_el8_')} == extra_vars
+    assert variables['repositories'] == []
 
 
 class TestInitContainer:

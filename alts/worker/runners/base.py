@@ -835,6 +835,15 @@ class BaseRunner(object):
             'tmt_is_needed': self.tmt_is_needed,
             'init_container': self.init_container,
         }
+        if (
+            self.tmt_is_needed
+            and self.dist_name == 'almalinux'
+            and self.dist_version.split('.')[0] == '8'
+            and CONFIG.tmt_el8_repository_url
+        ):
+            var_dict['tmt_el8_repository_url'] = CONFIG.tmt_el8_repository_url
+            if CONFIG.tmt_el8_repository_gpgkey:
+                var_dict['tmt_el8_repository_gpgkey'] = CONFIG.tmt_el8_repository_gpgkey
         dist_major_version = self.dist_version[0]
         if self.dist_name in CONFIG.rhel_flavors and dist_major_version in ('6', '7'):
             epel_release_url = CONFIG.epel_release_urls.get(dist_major_version)
