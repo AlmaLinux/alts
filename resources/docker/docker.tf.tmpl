@@ -6,6 +6,7 @@ resource "docker_container" "${container_name}" {
   image = docker_image.${dist_name}.image_id
   name = "${container_name}"
   must_run = true
+  init = true
   command = ["sleep", "21600"]
   env = [
 % if http_proxy:
