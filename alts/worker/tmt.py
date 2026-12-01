@@ -22,16 +22,12 @@ __all__ = [
     'build_tmt_command',
     'build_tmt_context',
     'build_distro_context',
-    'build_test_name_regex',
     'extract_step_errors',
+    'filter_discovered_tests',
     'find_internal_plans',
-    'get_excluded_tests',
     'get_tmt_test_key',
-    'glob_to_regex',
     'is_tmt_test_skipped',
-    'parse_discovered_tests',
     'parse_os_release',
-    'parse_results',
     'parse_step_status',
     'read_output_tail',
 ]
@@ -55,7 +51,6 @@ TMT_ENVIRONMENT = {'HOME': TMT_HOME, 'PATH': TMT_PATH}
 # tmt work directory like in CentOS CI: the test user can't read
 # the test files in the home directory of root
 TMT_RUN_DIR = '/var/tmp/tmt/run'
-TMT_DISCOVER_DIR = '/var/tmp/tmt/discover'
 TMT_TESTS_DIR = '/var/tmp/tmt-tests'
 # Where CentOS CI puts the RPMs of the build, tests look for them there
 TEST_ARTIFACTS_DIR = '/var/share/test-artifacts'
@@ -132,101 +127,11 @@ def get_tmt_test_key(name: str) -> str:
     return f'{TMT_TEST_PREFIX}{name}'
 
 
-def glob_to_regex(pattern: str) -> str:
-    """
-    Translates a shell pattern of skipped_tests into a regular
-    expression without anchors.
-
-    fnmatch.translate() isn't used because its result depends on the
-    Python version and the regex is matched by tmt in the environment,
-    on Python 3.6 on AlmaLinux 8.
-    """
-    result = []
-    i = 0
-    length = len(pattern)
-    while i < length:
-        char = pattern[i]
-        i += 1
-        if char == '*':
-            result.append('.*')
-        elif char == '?':
-            result.append('.')
-        elif char == '[':
-            end = i
-            if end < length and pattern[end] == '!':
-                end += 1
-            if end < length and pattern[end] == ']':
-                end += 1
-            while end < length and pattern[end] != ']':
-                end += 1
-            if end >= length:
-                result.append(re.escape(char))
-                continue
-            chars = pattern[i:end].replace('\\', '\\\\')
-            i = end + 1
-            if chars.startswith('!'):
-                chars = '^' + chars[1:]
-            elif chars.startswith('^'):
-                chars = '\\' + chars
-            result.append(f'[{chars}]')
-        else:
-            result.append(re.escape(char))
-    return ''.join(result)
-
-
-def get_skip_patterns(skipped_tests: Iterable[str]) -> List[str]:
-    """Shell patterns of the tmt test names from skipped_tests."""
-    return [
-        test[len(TMT_TEST_PREFIX):]
-        for test in skipped_tests
-        if test.startswith(TMT_TEST_PREFIX) and len(test) > len(TMT_TEST_PREFIX)
-    ]
-
-
-def build_test_name_regex(
-    skipped_tests: Iterable[str],
-    discovered: Iterable[DiscoveredTest] = (),
-) -> Optional[str]:
-    """
-    Regex for "tmt run tests --name" that selects every test except the
-    skipped ones. The skipped tests have to be left out of the tmt run,
-    not only out of its result: a test calling reboot aborts the whole
-    run (ALTS-5, CFG-6). tmt 1.26 (EPEL 8) has no "tests --exclude",
-    so it's a negative lookahead. tmt matches it with re.search()
-    against the test name.
-
-    A skip rule may name a test as the results do, with the discover
-    phase prefix (/cups-public/Sanity/...), which "tests --name" doesn't
-    see: such a test of the discovered ones is added by the name
-    without the prefix.
-    """
-    skipped_tests = list(skipped_tests)
-    patterns = get_skip_patterns(skipped_tests)
-    if not patterns:
-        return None
-    alternatives = [glob_to_regex(pattern) for pattern in patterns]
-    for test in discovered:
-        if test.filter_name == test.name:
-            continue
-        alternative = re.escape(test.filter_name)
-        if alternative not in alternatives and is_tmt_test_skipped(
-            test.name,
-            skipped_tests,
-            test.filter_name,
-        ):
-            alternatives.append(alternative)
-    return f'^(?!(?:{"|".join(alternatives)})$)'
-
-
-def get_excluded_tests(
-    discovered: Iterable[DiscoveredTest],
-    test_name_regex: Optional[str],
-) -> List[DiscoveredTest]:
-    """Discovered tests "tmt run tests --name REGEX" leaves out."""
-    if not test_name_regex:
-        return []
-    regex = re.compile(test_name_regex)
-    return [test for test in discovered if not regex.search(test.filter_name)]
+def has_test_skips(skipped_tests: Iterable[str]) -> bool:
+    return any(
+        rule.startswith(TMT_TEST_PREFIX) and len(rule) > len(TMT_TEST_PREFIX)
+        for rule in skipped_tests
+    )
 
 
 def is_tmt_test_skipped(
@@ -318,15 +223,15 @@ def build_tmt_command(
     context: Dict[str, str],
     environment: Optional[Dict[str, str]] = None,
     test_filter: Optional[str] = None,
-    test_name_regex: Optional[str] = None,
     feeling_safe: bool = True,
     run_dir: str = TMT_RUN_DIR,
     timeout: Optional[int] = None,
+    discover_only: bool = False,
 ) -> List[str]:
     """
     tmt [--feeling-safe] -c ... run --id DIR -e HOME=/root -e PATH=... --all
         provision --how local plans --name ^PLAN$ ...
-        [tests [--filter FILTER] [--name REGEX]]
+        [tests --filter FILTER]
 
     --feeling-safe: tmt >= 1.77 refuses "provision --how local" without
     it, tmt 1.26 from EPEL 8 doesn't know it (ALTS-6).
@@ -346,15 +251,15 @@ def build_tmt_command(
         cmd.extend(['-e', f'{key}={value}'])
     for key, value in TMT_ENVIRONMENT.items():
         cmd.extend(['-e', f'{key}={value}'])
-    cmd.extend(['--all', 'provision', '--how', 'local', 'plans'])
+    if discover_only:
+        cmd.append('discover')
+    else:
+        cmd.extend(['--all', 'provision', '--how', 'local'])
+    cmd.append('plans')
     for plan in plans:
         cmd.extend(['--name', plan_name_regex(plan)])
-    if test_filter or test_name_regex:
-        cmd.append('tests')
-        if test_filter:
-            cmd.extend(['--filter', test_filter])
-        if test_name_regex:
-            cmd.extend(['--name', test_name_regex])
+    if test_filter:
+        cmd.extend(['tests', '--filter', test_filter])
     return cmd
 
 
@@ -418,44 +323,79 @@ def parse_exported_plans(text: str) -> List[dict]:
     return _load_yaml_list(text)
 
 
-def parse_discovered_tests(text: str) -> List[DiscoveredTest]:
-    """
-    Tests of discover/tests.yaml of a plan. The discover phase is
-    discover-phase in recent tmt (1.78) and discover_phase in tmt 1.26.
-    """
-    return [
-        DiscoveredTest(
-            name=str(test['name']),
-            phase=str(
-                test.get('discover-phase') or test.get('discover_phase') or ''
-            ),
+def read_discovered_tests(text: str) -> List[dict]:
+    data = yaml.safe_load(text)
+    if not isinstance(data, list) or any(
+        not isinstance(item, dict)
+        or not isinstance(item.get('name'), str)
+        or not (item.get('discover-phase') or item.get('discover_phase'))
+        for item in data
+    ):
+        raise ValueError('Invalid tmt discover/tests.yaml')
+    return data
+
+
+def filter_discovered_tests(
+    text: str, skipped_tests: List[str],
+) -> Tuple[List[dict], List[DiscoveredTest]]:
+    # Preserve the phase entries. tmt 1.26 looks up every phase by name
+    # when resuming a run, even when it has no enabled tests left.
+    raw = read_discovered_tests(text)
+    excluded = []
+    for entry in raw:
+        test = DiscoveredTest(
+            entry['name'], entry.get('discover-phase') or entry['discover_phase'],
         )
-        for test in _load_yaml_list(text)
-        if test.get('name')
-    ]
+        if is_tmt_test_skipped(test.name, skipped_tests, test.filter_name):
+            entry['enabled'] = False
+            excluded.append(test)
+    if not any(entry.get('enabled', True) for entry in raw):
+        # Let tmt finish a zero-test plan directly after discover.
+        return [], excluded
+    return raw, excluded
 
 
-def parse_results(text: str, plan: str) -> List[TmtResult]:
-    """Results from execute/results.yaml of a plan."""
+def read_plan_results(text: str, plan: str) -> List[TmtResult]:
+    data = yaml.safe_load(text)
+    if not isinstance(data, list) or any(
+        not isinstance(item, dict)
+        or not isinstance(item.get('name'), str)
+        or not item['name']
+        or not isinstance(item.get('result'), str)
+        or item['result'] not in SUCCESS_OUTCOMES | SKIP_OUTCOMES | {'error', 'fail', 'pending'}
+        for item in data
+    ):
+        raise ValueError('Invalid tmt execute/results.yaml')
     results = []
-    for item in _load_yaml_list(text):
-        name = item.get('name')
-        if not name:
-            continue
+    for item in data:
         logs = item.get('log') or []
         if isinstance(logs, str):
             logs = [logs]
         results.append(
             TmtResult(
-                name=str(name),
+                name=item['name'],
                 plan=plan,
-                result=str(item.get('result') or 'error').lower(),
+                result=item['result'],
                 note=_note_to_text(item.get('note')),
                 duration=str(item.get('duration') or ''),
                 logs=[str(log) for log in logs],
             )
         )
     return results
+
+
+def tmt_exit_matches_results(exit_code: int, results: List[TmtResult]) -> bool:
+    outcomes = {result.result for result in results}
+    if not outcomes:
+        return exit_code in (0, 3)
+    if 'error' in outcomes:
+        return exit_code == 2
+    if outcomes & {'fail', 'warn'}:
+        return exit_code == 1
+    if outcomes == {'skip'}:
+        return exit_code in (2, 4)
+    # tmt 1.26 exits 2 when the only outcomes are info and/or skip.
+    return exit_code == 0 or (exit_code == 2 and 'pass' not in outcomes)
 
 
 def _note_to_text(note: Any) -> str:
@@ -532,6 +472,18 @@ def parse_step_status(text: str) -> Optional[str]:
 
 
 ANSI_ESCAPE_REGEX = re.compile(r'\x1b\[[0-9;]*m')
+
+
+def plan_had_no_tests(output: str, plan: str) -> bool:
+    in_plan = False
+    for line in ANSI_ESCAPE_REGEX.sub('', output).splitlines():
+        if not line.strip():
+            continue
+        if not line[0].isspace():
+            in_plan = line.strip() == plan
+        if in_plan and line.strip().endswith('No tests found, finishing plan.'):
+            return True
+    return False
 
 
 def extract_step_errors(

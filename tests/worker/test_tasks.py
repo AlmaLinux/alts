@@ -52,6 +52,7 @@ class FakeRunner:
         self,
         package_tests: dict,
         skipped_tests: Optional[List[str]] = None,
+        module: Optional[str] = None,
     ):
         self.stages.append('tmt_tests')
         self.received_skipped_tests = skipped_tests
@@ -314,3 +315,37 @@ def test_run_tests_tmt_task(
             'note': '',
         },
     }
+
+
+@pytest.mark.parametrize('aborted, skipped, tmt', [
+    (False, [], PACKAGE_TESTS['tmt']),
+    (False, [], {}),
+    (True, [], PACKAGE_TESTS['tmt']),
+    (False, ['tmt_tests'], PACKAGE_TESTS['tmt']),
+])
+def test_tmt_worker_defends_runner_type(monkeypatch, aborted, skipped, tmt):
+    monkeypatch.setattr(tasks.run_tests, 'is_aborted', lambda: aborted)
+    monkeypatch.setitem(tasks.RUNNER_MAPPING, 'opennebula', lambda *a, **k: pytest.fail('started VM'))
+    delivered = []
+    monkeypatch.setattr(tasks, 'post_task_result', lambda *args: delivered.append(args))
+    result = tasks.run_tests.run({
+        'task_id': 'task_id',
+        'runner_type': 'opennebula',
+        'dist_name': 'almalinux',
+        'dist_version': '9',
+        'dist_arch': 'x86_64',
+        'repositories': [],
+        'package_name': 'chrony',
+        'package_tests': dict(PACKAGE_TESTS, tmt=tmt),
+        'skipped_tests': skipped,
+        'callback_href': '/result',
+    }, {})
+    assert delivered == [('/result', result, {})]
+    if aborted:
+        assert result == {'revoked': True, 'skipped_tests': []}
+    elif skipped:
+        assert result == {'skipped_tests': ['tmt_tests']}
+    else:
+        assert result['tmt_tests']['success'] is False
+        assert 'require the Docker runner' in result['tmt_tests']['error']
+        assert [plan['name'] for plan in result['tmt_tests']['plans']] == tmt.get('plans', [])

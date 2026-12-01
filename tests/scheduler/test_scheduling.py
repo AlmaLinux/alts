@@ -193,3 +193,37 @@ def test_invalid_payload_does_not_stop_scheduler(
     monkeypatch.setattr(scheduling.time, 'sleep', stop)
     scheduler.run()
     assert scheduled == [2]
+
+
+@pytest.mark.parametrize('runner_type, runners', [
+    ('opennebula', 'all'),
+    ('any', ['opennebula']),
+    ('docker', []),
+])
+def test_tmt_rejection_posts_failure_without_a_queue(monkeypatch, runner_type, runners):
+    monkeypatch.setattr(CONFIG, 'supported_runners', runners)
+    scheduler = make_scheduler()
+    monkeypatch.setattr(scheduler, 'get_excluded_packages', lambda _: {})
+    monkeypatch.setattr(scheduling.run_tests, 'apply_async', lambda *a, **k: pytest.fail('queued'))
+    delivered = []
+
+    def callback(href, summary, stats):
+        delivered.append((href, summary, stats))
+        if len(delivered) == 1:
+            raise scheduling.requests.ConnectionError('temporary failure')
+
+    monkeypatch.setattr(scheduling, 'post_task_result', callback)
+    payload = make_payload('almalinux', '9', 'x86_64').model_dump()
+    payload.update(runner_type=runner_type, callback_href='/result', package_tests={
+        'url': 'https://example.org/tests.git',
+        'commit': 'a' * 40,
+        'tmt': {'plans': ['/plan']},
+    })
+    result = scheduler.schedule_test_task(TaskRequestPayload(**payload))
+    assert result['tmt_tests']['success'] is False
+    assert result['tmt_tests']['plans'] == [{
+        'name': '/plan', 'error': 'tmt tasks require a supported Docker runner',
+    }]
+    scheduler._post_tmt_rejection(payload['bs_task_id'])
+    assert delivered == [('/result', result, {})] * 2
+    assert not scheduler._pending_rejections

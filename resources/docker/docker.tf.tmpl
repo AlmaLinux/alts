@@ -2,16 +2,16 @@ provider "docker" {
   host = "unix:///run/docker.sock"
 }
 
+variable "image_id" {
+  type = string
+  default = ""
+}
+
 resource "docker_container" "${container_name}" {
-  image = docker_image.${dist_name}.image_id
+  image = var.image_id
   name = "${container_name}"
   must_run = true
-% if image_platform:
-  # The image of a tag serves several platforms (x86_64 and i686 tasks
-  # share almalinux/<ver>-init), so the container must ask for its own:
-  # without it Docker takes the host platform once its content is local
   platform = "${image_platform}"
-% endif
   # systemd is PID 1 (the CMD of the init image), D-21: the container
   # gets its own writable cgroup subtree, no --privileged, no host
   # cgroup tree
@@ -38,12 +38,6 @@ resource "docker_container" "${container_name}" {
   }
   dns = ["1.1.1.1", "8.8.8.8"]
 % endif
-}
-
-resource "docker_image" "${dist_name}" {
-  name         = "${image_name}"
-  platform     = "${image_platform}"
-  keep_locally = true
 }
 
 output "container_id" {

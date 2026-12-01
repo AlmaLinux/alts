@@ -46,6 +46,7 @@ def component_payload(scenario: str) -> dict:
         for payload in live(scenario, 'albs_payloads.json')
         if payload['package_tests']
     ]
+    payload['package_tests']['build_repository'] = payload['repositories'][0]['name']
     return payload
 
 
@@ -101,9 +102,12 @@ def assert_same_stage_log(flow: Flow, scenario: str):
         name for name in ReadingUploader.logs if name.startswith('tmt_tests_')
     ]
     assert name == f'tmt_tests_{flow.task_id}.log'
-    assert stage_log_head(ReadingUploader.logs[name]) == stage_log_head(
-        live_stage_log(scenario)
-    )
+    actual = stage_log_head(ReadingUploader.logs[name])
+    expected = stage_log_head(live_stage_log(scenario))
+    for prefix in ('Tests:', 'tmt context:', 'tmt exit code:'):
+        assert next(line for line in actual if line.startswith(prefix)) == next(
+            line for line in expected if line.startswith(prefix)
+        )
 
 
 def live_stage_log(scenario: str) -> str:
@@ -159,6 +163,7 @@ def test_live_payloads_are_scheduled(flow: Flow, scenario: str):
         package_tests = payload['package_tests']
         assert task_params['package_tests'] == dict(
             package_tests,
+            build_repository=None,
             tmt=dict(package_tests['tmt'], filter=None),
         )
 
@@ -185,9 +190,8 @@ def test_live_skipped_tmt_test(flow: Flow):
     assert payload['skipped_tests'] == ['tmt_test_/e2e/skipme']
     result = run_live(flow, 'e2e-plans')
     (command,) = tmt_exec_commands(flow)
-    assert command == real_tmt_command('e2e-plans')
-    assert command[-3:] == ['tests', '--name', '^(?!(?:/e2e/skipme)$)']
-    # The fake tmt saw the test and the regex excluded it
+    assert command == real_tmt_command('e2e-plans')[:-3]
+    # ALTS removed the test from the saved discovery state before resuming tmt.
     (tmt_run,) = flow.tmt_runs()
     assert tmt_run['executed'] == {
         '/plans/e2e/gating': ['/e2e/pass'],

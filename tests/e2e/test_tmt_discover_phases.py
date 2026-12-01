@@ -7,10 +7,10 @@ or a test calling reboot runs and aborts the whole tmt run (pilot import
 of 2026-11-26). Data: tests/fixtures/tmt/cups-al9.
 """
 
-import re
 from pathlib import Path
 
 import pytest
+import yaml
 
 from tests.e2e.test_tmt_task_flow import (  # noqa: F401 (fixture)
     FIXTURES,
@@ -91,18 +91,14 @@ def test_skipped_reboot_test_is_not_run(
     assert discover['plan_regexes'] == [r'^/plans/tier2\-tier3/public$']
     tests_yaml = Path(
         flow.state, 'containers', next(iter(flow.containers())), 'fs',
-        'var/tmp/tmt/discover', PLAN.lstrip('/'), 'discover', 'tests.yaml',
+        'var/tmp/tmt/run', PLAN.lstrip('/'), 'discover', 'tests.yaml',
     ).read_text()
     assert f'{phase_key}: cups-public' in tests_yaml
 
     (tmt_run,) = flow.tmt_runs()
-    (test_regex,) = tmt_run['test_regexes']
-    # What tmt matches: the names without the phase prefix
-    assert not re.search(test_regex, '/Sanity/cups-systemd-units-smoke')
-    assert re.search(test_regex, '/Regression/bz491190-sendff-doesnt-work')
-    assert re.search(
-        test_regex, '/Regression/bz1659111-correct-permissions-on-logs',
-    )
+    assert tmt_run['test_regexes'] == []
+    assert next(test for test in yaml.safe_load(tests_yaml)
+                if test["name"] == REBOOT_TEST)["enabled"] is False
     assert tmt_run['executed'] == {PLAN: OTHER_TESTS}
 
     assert result['skipped_tests'] == [f'tmt_test_{REBOOT_TEST}']
@@ -113,10 +109,13 @@ def test_skipped_reboot_test_is_not_run(
         f'tmt_test_{name}': ('pass', True, name, PLAN) for name in OTHER_TESTS
     }
     tmt_tests = result['tmt_tests']
-    assert tmt_tests['success'] is True
+    assert tmt_tests['success'] is False
     assert tmt_tests['tmt_exit_code'] == 0
     assert tmt_tests['counts'] == {'pass': 2}
-    assert tmt_tests['plans'] == [{'name': PLAN, 'counts': {'pass': 2}}]
+    assert tmt_tests['plans'] == [
+        {'name': PLAN, 'counts': {'pass': 2}},
+        {'name': '/plans/tier2-tier3/internal', 'error': 'excluded: internal plan'},
+    ]
     assert tmt_tests['excluded_plans'] == [
         {'name': '/plans/tier2-tier3/internal', 'reason': 'internal plan'},
     ]

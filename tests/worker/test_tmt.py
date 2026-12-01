@@ -2,35 +2,29 @@ import re
 from typing import List, Optional
 
 import pytest
+import yaml
 
 from alts.worker.tmt import (
     DiscoveredTest,
     TmtResult,
     build_distro_context,
-    build_test_name_regex,
     build_tmt_command,
     build_tmt_context,
     count_outcomes,
     extract_step_errors,
+    filter_discovered_tests,
     find_internal_plans,
-    get_excluded_tests,
     is_tmt_test_skipped,
     make_result_keys,
-    parse_discovered_tests,
     parse_os_release,
-    parse_results,
     parse_step_status,
     read_output_tail,
+    read_plan_results,
 )
 
 TMT_PATH = 'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'
 # tmt runs the tests without HOME (foomatic-rip of cups-filters crashes)
 TMT_HOME = 'HOME=/root'
-
-
-def tmt_selects(regex: Optional[str], name: str) -> bool:
-    """tmt selects the test if "tests --name" regex is found in its name."""
-    return regex is None or re.search(regex, name) is not None
 
 
 @pytest.mark.parametrize(
@@ -84,21 +78,10 @@ def tmt_selects(regex: Optional[str], name: str) -> bool:
         ),
     ],
 )
-def test_build_test_name_regex(
-    skipped_tests: Optional[List[str]],
-    selected: List[str],
-    excluded: List[str],
-):
-    regex = build_test_name_regex(skipped_tests or [])
-    if not any(
-        test.startswith('tmt_test_') for test in skipped_tests or []
-    ):
-        assert regex is None
+def test_skip_rule_name_patterns(skipped_tests, selected, excluded):
     for name in selected:
-        assert tmt_selects(regex, name), name
         assert not is_tmt_test_skipped(name, skipped_tests or [])
     for name in excluded:
-        assert not tmt_selects(regex, name), name
         assert is_tmt_test_skipped(name, skipped_tests or [])
 
 
@@ -169,7 +152,6 @@ def test_build_tmt_command():
             'TEST_PROFILE': 'container', 'PATH': '/bin', 'HOME': '/home/x',
         },
         test_filter='tier: 1',
-        test_name_regex='^(?!(?:/Sanity/x)$)',
         feeling_safe=True,
         timeout=5400,
     )
@@ -186,7 +168,7 @@ def test_build_tmt_command():
         'plans',
         '--name', r'^/plans/tier1/public$',
         '--name', r'^/plans/others/public$',
-        'tests', '--filter', 'tier: 1', '--name', '^(?!(?:/Sanity/x)$)',
+        'tests', '--filter', 'tier: 1',
     ]
 
 
@@ -271,12 +253,11 @@ RESULTS_YAML = """
   duration: '00:01:00'
 - name: /Regression/skipped
   result: skip
-- result: pass
 """
 
 
 def test_parse_results():
-    results = parse_results(RESULTS_YAML, '/plans/tier1/public')
+    results = read_plan_results(RESULTS_YAML, '/plans/tier1/public')
     assert results == [
         TmtResult(
             name='/Sanity/basic',
@@ -320,33 +301,24 @@ def test_parse_results():
     }
 
 
-@pytest.mark.parametrize('text', ['', '[]', 'null'])
-def test_parse_empty_results(text: str):
-    assert parse_results(text, '/plans/x') == []
-
-
-def test_parse_discovered_tests():
-    assert parse_discovered_tests(
-        '- name: /Sanity/a\n  path: /Sanity/a\n- name: /b\n- summary: x\n'
-    ) == [DiscoveredTest('/Sanity/a'), DiscoveredTest('/b')]
+@pytest.mark.parametrize('text', ['', 'null', '- name: /a', '- result: pass'])
+def test_malformed_results_are_not_zero(text):
+    with pytest.raises(ValueError):
+        read_plan_results(text, '/plans/x')
 
 
 @pytest.mark.parametrize('phase_key', ['discover-phase', 'discover_phase'])
-def test_parse_discovered_tests_of_several_phases(phase_key: str):
-    # discover-phase: tmt 1.78, discover_phase: tmt 1.26 (EPEL 8)
-    tests = parse_discovered_tests(
-        f'- name: /cups-public/Sanity/smoke\n  {phase_key}: cups-public\n'
-        f'- name: /cups-filters-public/Sanity/x\n'
-        f'  {phase_key}: cups-filters-public\n'
-    )
-    assert tests == [
-        DiscoveredTest('/cups-public/Sanity/smoke', 'cups-public'),
-        DiscoveredTest('/cups-filters-public/Sanity/x', 'cups-filters-public'),
+def test_skip_duplicate_name_in_only_one_phase(phase_key):
+    raw = [
+        {'name': f'/{phase}/same', phase_key: phase, 'serial-number': index}
+        for index, phase in enumerate(('one', 'two'), 1)
     ]
-    assert [test.filter_name for test in tests] == [
-        '/Sanity/smoke',
-        '/Sanity/x',
-    ]
+    state, skipped = filter_discovered_tests(yaml.safe_dump(raw), ['tmt_test_/one/same'])
+    assert state == [dict(raw[0], enabled=False), raw[1]]
+    assert skipped == [DiscoveredTest('/one/same', 'one')]
+    state, skipped = filter_discovered_tests(yaml.safe_dump(raw), ['tmt_test_/same'])
+    assert state == []
+    assert len(skipped) == 2
 
 
 @pytest.mark.parametrize(
@@ -443,35 +415,12 @@ def test_skip_rules_with_phase_prefix(
     the prefix, which "tmt run tests --name" matches: the test is left
     out of the run in both cases.
     """
-    regex = build_test_name_regex(skipped_tests, CUPS_DISCOVERED)
-    assert [
-        test.name for test in get_excluded_tests(CUPS_DISCOVERED, regex)
-    ] == excluded
-    for test in CUPS_DISCOVERED:
-        # What tmt itself does with the regex
-        assert tmt_selects(regex, test.filter_name) == (
-            test.name not in excluded
-        ), test.name
-        assert is_tmt_test_skipped(
-            test.name,
-            skipped_tests,
-            test.filter_name,
-        ) == (test.name in excluded), test.name
-
-
-def test_skip_rule_with_phase_prefix_without_discovery():
-    # Without the discovered tests only the results can be matched
-    skipped_tests = ['tmt_test_/cups-public/Sanity/cups-systemd-units-smoke']
-    regex = build_test_name_regex(skipped_tests)
-    assert tmt_selects(regex, '/Sanity/cups-systemd-units-smoke')
-    assert is_tmt_test_skipped(
-        '/cups-public/Sanity/cups-systemd-units-smoke',
-        skipped_tests,
-    )
-
-
-def test_get_excluded_tests_without_regex():
-    assert get_excluded_tests(CUPS_DISCOVERED, None) == []
+    state = yaml.safe_dump([
+        {'name': test.name, 'discover-phase': test.phase}
+        for test in CUPS_DISCOVERED
+    ])
+    _, matches = filter_discovered_tests(state, skipped_tests)
+    assert [test.name for test in matches] == excluded
 
 
 def test_make_result_keys():

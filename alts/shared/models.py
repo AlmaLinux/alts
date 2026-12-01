@@ -100,6 +100,8 @@ class PackageTests(BaseModel):
     # put into /var/share/test-artifacts, as CentOS CI does (ALTS-5),
     # as dnf package specs, e.g. name-version-release.arch
     packages: List[str] = []
+    # Repository ID for this build's RPMs on the task platform and arch.
+    build_repository: Optional[str] = None
     # Run the tmt tests stage; a task with it is a component test task
     # (D-3): the stages of a single package are not run
     tmt: Optional[TmtTestsConfig] = None

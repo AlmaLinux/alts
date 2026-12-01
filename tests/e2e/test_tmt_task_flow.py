@@ -44,7 +44,9 @@ INIT_CONTAINER = {
 
 
 def load_payload(scenario: str) -> dict:
-    return json.loads(Path(FIXTURES, scenario, 'payload.json').read_text())
+    payload = json.loads(Path(FIXTURES, scenario, 'payload.json').read_text())
+    payload['package_tests']['build_repository'] = payload['repositories'][0]['name']
+    return payload
 
 
 class FakeSession:
@@ -392,7 +394,7 @@ def test_synthetic_plans(
         r'^/plans/e2e/gating$',
         r'^/plans/e2e/info$',
     ]
-    assert tmt_run['test_regexes'] == [r'^(?!(?:/e2e/skipme)$)']
+    assert tmt_run['test_regexes'] == []
     assert tmt_run['executed'] == {
         '/plans/e2e/gating': ['/e2e/pass', '/e2e/fail'],
         '/plans/e2e/info': ['/e2e/pass', '/e2e/warn', '/e2e/skipped-by-tmt'],
@@ -419,13 +421,14 @@ def test_synthetic_plans(
         result['tmt']['tmt_test_/e2e/fail']['output']
     )
     tmt_tests = result['tmt_tests']
-    assert tmt_tests['success'] is True
+    assert tmt_tests['success'] is False
     assert tmt_tests['tmt_exit_code'] == 1
     assert tmt_tests['counts'] == {'pass': 2, 'fail': 1, 'warn': 1}
     assert tmt_tests['plans'] == [
         {'name': '/plans/e2e/gating', 'counts': {'pass': 1, 'fail': 1}},
         {'name': '/plans/e2e/info',
          'counts': {'pass': 1, 'warn': 1, 'skip': 1}},
+        {'name': '/plans/e2e/internal', 'error': 'excluded: internal plan'},
     ]
     assert tmt_tests['excluded_plans'] == [
         {'name': '/plans/e2e/internal', 'reason': 'internal plan'},
@@ -471,8 +474,9 @@ def test_reboot_stops_container(flow: Flow, tmp_path: Path):
     assert tmt_tests['success'] is False
     assert tmt_tests['tmt_exit_code'] == 143
     assert tmt_tests['plans'] == [
-        {'name': '/plans/e2e/gating', 'counts': {'pass': 1, 'pending': 1}},
-        {'name': '/plans/e2e/info', 'error': 'no results'},
+        {'name': '/plans/e2e/gating', 'error': 'execute failed'},
+        {'name': '/plans/e2e/info', 'error': 'provision failed'},
+        {'name': '/plans/e2e/internal', 'error': 'excluded: internal plan'},
     ]
     assert result['stop_environment'] == {'success': True}
     stage_log = next(
@@ -496,12 +500,14 @@ def test_discover_failed(flow: Flow, tmp_path: Path):
     scenario = scenario_copy(
         tmp_path, 'e2e-plans', discover_fail={'/plans/e2e/info': error},
     )
-    result = flow.run(scenario, load_payload('e2e-plans'))
+    payload = load_payload('e2e-plans')
+    payload['skipped_tests'] = []
+    result = flow.run(scenario, payload)
 
     tmt_tests = result['tmt_tests']
     assert tmt_tests['success'] is False
     assert tmt_tests['tmt_exit_code'] == 2
-    gating, info = tmt_tests['plans']
+    gating, info, _ = tmt_tests['plans']
     assert gating['name'] == '/plans/e2e/gating'
     assert 'counts' in gating
     assert info == {
@@ -520,10 +526,15 @@ def test_unknown_commit(flow: Flow):
     payload = load_payload('grep-al9')
     payload['package_tests']['commit'] = 'f' * 40
     result = flow.run(FIXTURES / 'grep-al9', payload)
-    assert result['tmt_tests'] == {
+    report = result['tmt_tests']
+    plans = report.pop('plans')
+    assert [entry['name'] for entry in plans] == payload['package_tests']['tmt']['plans']
+    assert all(payload['package_tests']['commit'] in entry['error'] for entry in plans)
+    assert report == {
         'success': False,
         'url': 'https://git.almalinux.org/tests/grep.git',
         'commit': 'f' * 40,
+        'counts': {},
     }
     assert 'tmt' not in result
     assert flow.calls('tmt') == []

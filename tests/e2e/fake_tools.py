@@ -20,6 +20,7 @@ Environment: FAKE_ALTS_STATE (state directory), FAKE_ALTS_SCENARIO
 usage: fake_tools.py docker|terraform|ansible-playbook|git ARGS...
 """
 
+import hashlib
 import json
 import os
 import re
@@ -86,6 +87,10 @@ def image_platforms(image):
     return local_images().get(image, [HOST_PLATFORM])
 
 
+def image_id(image, platform):
+    return 'sha256:' + hashlib.sha256(f'{image} {platform}'.encode()).hexdigest()
+
+
 def add_image_platform(image, platform):
     images = local_images()
     platforms = images.setdefault(image, [HOST_PLATFORM])
@@ -112,9 +117,7 @@ def out(stdout='', stderr='', code=0):
 # terraform
 
 def parse_docker_tf(text):
-    container = text[text.index('resource "docker_container"'):
-                     text.index('resource "docker_image"')]
-    image = text[text.index('resource "docker_image"'):]
+    container = text[text.index('resource "docker_container"'): ]
 
     def value(block, key):
         match = re.search(rf'^\s*{key}\s*=\s*(.+)$', block, re.M)
@@ -125,11 +128,8 @@ def parse_docker_tf(text):
     security_opts = value(container, 'security_opts')
     return {
         'name': json.loads(value(container, 'name')),
-        'image': json.loads(value(image, 'name')),
-        # Docker creates the container for this platform; the pull of
-        # the image has its own
+        'image': value(container, 'image'),
         'platform': json.loads(value(container, 'platform') or 'null'),
-        'image_platform': json.loads(value(image, 'platform')),
         'cgroupns_mode': json.loads(value(container, 'cgroupns_mode') or 'null'),
         'security_opts': json.loads(security_opts) if security_opts else [],
         'tmpfs': re.findall(r'"([^"]+)" = ""', tmpfs.group(1)) if tmpfs else [],
@@ -148,17 +148,17 @@ def terraform(args):
     name = parse_docker_tf(tf)['name']
     if command == 'apply':
         config = parse_docker_tf(tf)
-        image = config['image']
-        # The provider pulls only an image the worker doesn't have by
-        # name; Docker creates the container for the platform asked or
-        # for the host one
+        assert config['image'] == 'var.image_id'
+        tfvars = Path('docker.auto.tfvars').read_text()
+        resolved = json.loads(tfvars.split('=', 1)[1].strip())
         platform = config['platform']
-        if platform and platform not in image_platforms(image):
-            out(stderr=(
-                'Error: Unable to create container: Error response from '
-                f'daemon: image with reference {image} was found but does '
-                f'not provide the specified platform ({platform})\n'
-            ), code=1)
+        image = next(
+            image for image, platforms in local_images().items()
+            if platform in platforms and image_id(image, platform) == resolved
+        )
+        config['image'] = image
+        config['image_id'] = resolved
+        config['image_platform'] = platform
         config['runtime_platform'] = platform or HOST_PLATFORM
         version = image.rsplit(':', 1)[1]
         major = '10-kitten' if 'kitten' in version else version.split('.')[0]
@@ -230,7 +230,8 @@ def docker(args):
                 f'was found but does not provide the specified platform '
                 f'({platform})\n'
             ), code=1)
-        out(platform + '\n')
+        add_image_platform(image, platform)
+        out(f'{image_id(image, platform)} {platform}\n')
     if command == 'pull':
         image = args[-1]
         add_image_platform(image, option(args, '--platform'))
@@ -251,7 +252,10 @@ def docker(args):
         if not src_path.exists():
             out(stderr=f'Error: No such file or directory: {src}\n', code=1)
         dst_path.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copytree(src_path, dst_path)
+        if src_path.is_dir():
+            shutil.copytree(src_path, dst_path)
+        else:
+            shutil.copyfile(src_path, dst_path)
         out()
     if command == 'rm':
         out(args[-1] + '\n')
@@ -287,19 +291,20 @@ def docker_exec(args):
         for spec in cmd[cmd.index('--destdir') + 2:]:
             (destdir / f'{spec}.rpm').write_text('rpm')
         out()
+    if cmd[0] == 'bash' and 'rpm -qp' in cmd[2]:
+        artifacts = in_fs(name, '/var/share/test-artifacts')
+        out(''.join(f'{p.name[:-4]} {"a" * 64}\n' for p in artifacts.glob('*.rpm')))
     if cmd[0] == 'bash' and 'install' in cmd[2]:
         artifacts = in_fs(name, '/var/share/test-artifacts')
         installed = sorted(p.name[:-4] for p in artifacts.glob('*.rpm'))
         config['installed'] = installed
         save_config(name, config)
         out('Complete!\n')
-    if cmd[0] == 'rpm' and cmd[1] == '-q':
-        installed = config.get('installed', [])
-        lines = [
-            spec if spec in installed else f'package {spec} is not installed'
-            for spec in cmd[2:]
-        ]
-        out('\n'.join(lines) + '\n')
+    if cmd[:2] == ['rpm', '-qa'] and '--qf' in cmd:
+        out(''.join(f'{spec} {"a" * 64}\n' for spec in config.get('installed', [])))
+    if cmd[:2] == ['rm', '-f']:
+        in_fs(name, cmd[2]).unlink(missing_ok=True)
+        out()
     if cmd[0] == 'tmt':
         tmt(name, config, cmd[1:], options.get('--workdir', [''])[0])
     # lsblk, df, rpm -qa, py.test... in the regular stages
@@ -400,13 +405,13 @@ def tmt(name, config, args, workdir):
         if not config['running']:
             # tmt was killed with the container, later plans don't run
             break
-        if not discover_only and plan in discover_fail:
+        if plan in discover_fail:
             # tmt saves discover/step.yaml as "todo" when it wakes the
             # step up and "done" only once discover has finished; a
             # failed discover leaves "todo" and an empty results.yaml
             plan_dir = in_fs(name, run_id) / plan.lstrip('/')
             write_step_status(plan_dir, 'todo')
-            (plan_dir / 'execute').mkdir(parents=True)
+            (plan_dir / 'execute').mkdir(parents=True, exist_ok=True)
             (plan_dir / 'execute' / 'results.yaml').write_text('[]\n')
             errors.append(
                 f'{plan}\n    discover\n        how: fmf\n'
@@ -424,25 +429,35 @@ def tmt(name, config, args, workdir):
             )
         ]
         plan_dir = in_fs(name, run_id) / plan.lstrip('/')
-        if discover_only:
-            # tmt 1.26 writes discover_phase, newer tmt discover-phase
+        state = plan_dir / 'discover' / 'tests.yaml'
+        if state.is_file() and not discover_only:
+            selected = {test['name'] for test in yaml.safe_load(state.read_text())
+                        if test.get('enabled', True)}
+            tests = [test for test in tests if test['name'] in selected]
+        else:
             phase_key = (
                 'discover-phase' if '--feeling-safe' in config['tmt_help']
                 else 'discover_phase'
             )
-            (plan_dir / 'discover').mkdir(parents=True)
-            (plan_dir / 'discover' / 'tests.yaml').write_text(yaml.safe_dump(
-                [{'name': test['name'], 'path': test['name'],
-                  phase_key: split_phase(plan, test['name'])[0]}
-                 for test in tests],
-            ))
+            write_step_status(plan_dir, 'done')
+            state.write_text(yaml.safe_dump([
+                {'name': test['name'], 'path': test['name'],
+                 phase_key: split_phase(plan, test['name'])[0]}
+                for test in tests
+            ]))
+        if discover_only:
             continue
-        write_step_status(plan_dir, 'done')
+        if tests:
+            for step in ('provision', 'prepare', 'execute', 'report', 'finish'):
+                write_step_status(plan_dir, 'done', step)
         executed[plan] = [test['name'] for test in tests]
-        outcomes.extend(
-            result['result']
-            for result in write_results(name, config, plan_dir, tests, plan)
-        )
+        if tests:
+            outcomes.extend(
+                result['result']
+                for result in write_results(name, config, plan_dir, tests, plan)
+            )
+            if not config['running']:
+                write_step_status(plan_dir, 'todo', 'execute')
     log_call(
         'tmt', args, workdir=workdir, context=context,
         environment=environment, feeling_safe=feeling_safe,
@@ -450,8 +465,6 @@ def tmt(name, config, args, workdir):
         test_filters=test_filters, discover_only=discover_only,
         executed=executed,
     )
-    if discover_only:
-        out()
     if not config['running']:
         out('Aborted!\n', code=143)
     if errors:
@@ -459,13 +472,21 @@ def tmt(name, config, args, workdir):
         # outcome
         out(f'summary: {len(outcomes)} tests executed\n',
             '\n'.join(errors) + '\nplan failed.\n', code=2)
-    out(f'summary: {len(outcomes)} tests executed\n',
-        code=0 if all(o in ('pass', 'info', 'skip') for o in outcomes) else 1)
+    if discover_only:
+        out()
+    no_tests = ''.join(f'{plan}\n    warning: No tests found, finishing plan.\n'
+                       for plan, tests in executed.items() if not tests)
+    code = 3 if not outcomes else 0
+    if set(outcomes) & {'fail', 'warn'}:
+        code = 1
+    if 'error' in outcomes:
+        code = 2
+    out(f'{no_tests}summary: {len(outcomes)} tests executed\n', code=code)
 
 
-def write_step_status(plan_dir, status):
+def write_step_status(plan_dir, status, name='discover'):
     """discover/step.yaml of a plan, as tmt saves it."""
-    step = plan_dir / 'discover' / 'step.yaml'
+    step = plan_dir / name / 'step.yaml'
     step.parent.mkdir(parents=True, exist_ok=True)
     step.write_text(yaml.safe_dump({'status': status, 'data': []}))
 
@@ -477,7 +498,7 @@ def write_results(name, config, plan_dir, tests, plan):
     the others are made up.
     """
     execute = plan_dir / 'execute'
-    execute.mkdir(parents=True)
+    execute.mkdir(parents=True, exist_ok=True)
     reboot = scenario().get('reboot')
     results = []
     for test in tests:

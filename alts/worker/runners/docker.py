@@ -16,6 +16,7 @@ from typing import (
     Tuple,
 )
 
+from filelock import FileLock
 from plumbum import local
 
 from alts.shared.exceptions import (
@@ -42,9 +43,15 @@ INIT_CONTAINER_MIN_DOCKER_VERSION = (28, 0)
 CGROUP_V2_CONTROLLERS_FILE = '/sys/fs/cgroup/cgroup.controllers'
 IMAGE_PULL_TIMEOUT = 1800  # 30 minutes in seconds
 # "linux/386", "linux/amd64/v2", like ARCH_PLATFORM_MAPPING
-IMAGE_PLATFORM_FORMAT = (
-    '{{.Os}}/{{.Architecture}}{{with .Variant}}/{{.}}{{end}}'
+IMAGE_ID_FORMAT = (
+    '{{.Id}} {{.Os}}/{{.Architecture}}{{with .Variant}}/{{.}}{{end}}'
+    '{{with .Descriptor}} {{.MediaType}}{{end}}'
 )
+IMAGE_INDEX_TYPES = {
+    'application/vnd.oci.image.index.v1+json',
+    'application/vnd.docker.distribution.manifest.list.v2+json',
+}
+IMAGE_RESOLUTION_LOCK = '/tmp/alts_docker_image_resolution.lock'
 
 
 def same_platform(first: str, second: str) -> bool:
@@ -197,7 +204,9 @@ class DockerRunner(BaseRunner):
         """
         docker_tf_file = os.path.join(self._work_dir, self.TF_MAIN_FILE)
         image_platform = ARCH_PLATFORM_MAPPING.get(self.dist_arch)
-        image_name = self.docker_image
+        self._logger.debug('Using Docker image %s for %s', self.docker_image, image_platform)
+        if not image_platform:
+            raise ValueError(f'Unsupported Docker architecture: {self.dist_arch}')
         external_network = os.environ.get('EXTERNAL_NETWORK', None)
         http_proxy = os.environ.get('http_proxy', None)
         https_proxy = os.environ.get('https_proxy', None)
@@ -208,8 +217,6 @@ class DockerRunner(BaseRunner):
             docker_tf_file,
             container_name=self.env_name,
             external_network=external_network,
-            dist_name=self.dist_name,
-            image_name=image_name,
             image_platform=image_platform,
             http_proxy=http_proxy,
             https_proxy=https_proxy,
@@ -262,43 +269,60 @@ class DockerRunner(BaseRunner):
     ) -> Tuple[int, str, str]:
         return local['docker'].run(args=args, retcode=None, timeout=timeout)
 
-    def ensure_image_platform(self) -> Optional[str]:
-        """
-        Pulls the image for the platform of the task unless the worker
-        has it. x86_64 and i686 tasks share the tags of the init images
-        (one tag, several platforms), and the docker_image resource of
-        Terraform pulls only an image the worker doesn't have by name,
-        whatever platforms it has, so an i686 task could find only the
-        x86_64 image of the tag. "docker image inspect --platform" needs
-        Docker 28.1; with older Docker the image is always pulled.
-        Returns the error or None.
-        """
-        platform = ARCH_PLATFORM_MAPPING.get(self.dist_arch)
-        if not platform:
-            return None
+    def _resolve_image_id(self, platform: str) -> Tuple[Optional[str], str]:
         image = self.docker_image
-        exit_code, stdout, _ = self.run_docker(
-            'image', 'inspect', '--platform', platform,
-            '--format', IMAGE_PLATFORM_FORMAT, image,
-        )
-        if exit_code == 0 and same_platform(stdout.strip(), platform):
-            return None
-        self._logger.info('Pulling %s for %s', image, platform)
-        exit_code, stdout, stderr = self.run_docker(
-            'pull', '--platform', platform, image,
-            timeout=IMAGE_PULL_TIMEOUT,
-        )
-        if exit_code != 0:
-            return f'Cannot pull {image} for {platform}: {stderr or stdout}'
-        return None
+
+        def inspect(*options, allow_index=False):
+            exit_code, stdout, stderr = self.run_docker(
+                'image', 'inspect', *options, '--format', IMAGE_ID_FORMAT, image,
+            )
+            fields = stdout.split()
+            if exit_code == 0 and len(fields) >= 2:
+                image_id, actual = fields[:2]
+                is_index = len(fields) == 3 and fields[2] in IMAGE_INDEX_TYPES
+                if re.fullmatch(r'sha256:[0-9a-f]{64}', image_id) and (
+                    same_platform(actual, platform) or (allow_index and is_index)
+                ):
+                    return image_id, ''
+            return None, stderr or stdout
+
+        # Classic Docker moves the tag when another architecture is pulled.
+        # Resolve the immutable ID while holding the same lock as other ALTS
+        # pulls. Terraform uses the ID and can run after releasing the lock.
+        with FileLock(IMAGE_RESOLUTION_LOCK, timeout=IMAGE_PULL_TIMEOUT):
+            image_id, _ = inspect('--platform', platform)
+            if image_id:
+                return image_id, ''
+            self._logger.info('Pulling %s for %s', image, platform)
+            exit_code, stdout, stderr = self.run_docker(
+                'pull', '--platform', platform, image,
+                timeout=IMAGE_PULL_TIMEOUT,
+            )
+            if exit_code != 0:
+                return None, f'Cannot pull {image} for {platform}: {stderr or stdout}'
+            image_id, error = inspect('--platform', platform)
+            if not image_id:
+                # Docker 28.0 lacks platform-aware inspect. On the classic store
+                # inspect sees the image just pulled. On containerd it returns
+                # the index ID, and ContainerCreate selects the pulled platform.
+                image_id, error = inspect(allow_index=True)
+            if image_id:
+                return image_id, ''
+            return None, f'Cannot resolve {image} for {platform}: {error}'
 
     def _start_env(self):
         error = self.check_init_container_support()
-        if not error:
-            error = self.ensure_image_platform()
         if error:
             self._logger.error(error)
             return 1, '', error
+        image_id, error = self._resolve_image_id(ARCH_PLATFORM_MAPPING[self.dist_arch])
+        if not image_id:
+            self._logger.error(error)
+            return 1, '', error
+        # Retain the same input for Terraform destroy.
+        Path(self._work_dir, 'docker.auto.tfvars').write_text(
+            f'image_id = "{image_id}"\n',
+        )
         return super()._start_env()
 
     def _render_tf_variables_file(self):

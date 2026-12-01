@@ -50,6 +50,7 @@ def test_task_request_payload_package_tests():
         'url': 'https://git.almalinux.org/tests/chrony.git',
         'commit': 'A' * 40,
         'packages': ['chrony-4.6-1.el9.x86_64'],
+        'build_repository': 'almalinux-9-x86_64-1001-br',
         'tmt': {
             'plans': ['/plans/tier1/public'],
             'filter': 'tier: 1',
@@ -63,6 +64,7 @@ def test_task_request_payload_package_tests():
         'url': 'https://git.almalinux.org/tests/chrony.git',
         'commit': 'a' * 40,
         'packages': ['chrony-4.6-1.el9.x86_64'],
+        'build_repository': 'almalinux-9-x86_64-1001-br',
         'tmt': {
             'plans': ['/plans/tier1/public'],
             'filter': 'tier: 1',
@@ -104,6 +106,7 @@ def test_package_tests_gating_is_ignored(gating: dict):
         'url': 'https://git.almalinux.org/tests/cups.git',
         'commit': 'b' * 40,
         'packages': [],
+        'build_repository': None,
         'tmt': {
             'plans': ['/plans/tier1/public', '/plans/others/public'],
             'filter': None,
