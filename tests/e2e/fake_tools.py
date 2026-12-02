@@ -231,7 +231,11 @@ def docker(args):
                 f'({platform})\n'
             ), code=1)
         add_image_platform(image, platform)
-        out(f'{image_id(image, platform)} {platform}\n')
+        os_name, arch, *variant = platform.split('/')
+        info = {'Id': image_id(image, platform), 'Os': os_name, 'Architecture': arch}
+        if variant:
+            info['Variant'] = variant[0]
+        out(json.dumps(info) + '\n')
     if command == 'pull':
         image = args[-1]
         add_image_platform(image, option(args, '--platform'))

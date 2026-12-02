@@ -4,6 +4,7 @@
 
 """AlmaLinux Test System docker environment runner."""
 
+import json
 import os
 import re
 from pathlib import Path
@@ -42,11 +43,6 @@ __all__ = ['DockerImageNotConfigured', 'DockerRunner']
 INIT_CONTAINER_MIN_DOCKER_VERSION = (28, 0)
 CGROUP_V2_CONTROLLERS_FILE = '/sys/fs/cgroup/cgroup.controllers'
 IMAGE_PULL_TIMEOUT = 1800  # 30 minutes in seconds
-# "linux/386", "linux/amd64/v2", like ARCH_PLATFORM_MAPPING
-IMAGE_ID_FORMAT = (
-    '{{.Id}} {{.Os}}/{{.Architecture}}{{with .Variant}}/{{.}}{{end}}'
-    '{{with .Descriptor}} {{.MediaType}}{{end}}'
-)
 IMAGE_INDEX_TYPES = {
     'application/vnd.oci.image.index.v1+json',
     'application/vnd.docker.distribution.manifest.list.v2+json',
@@ -274,17 +270,45 @@ class DockerRunner(BaseRunner):
 
         def inspect(*options, allow_index=False):
             exit_code, stdout, stderr = self.run_docker(
-                'image', 'inspect', *options, '--format', IMAGE_ID_FORMAT, image,
+                'image', 'inspect', *options, '--format', '{{json .}}', image,
             )
-            fields = stdout.split()
-            if exit_code == 0 and len(fields) >= 2:
-                image_id, actual = fields[:2]
-                is_index = len(fields) == 3 and fields[2] in IMAGE_INDEX_TYPES
-                if re.fullmatch(r'sha256:[0-9a-f]{64}', image_id) and (
-                    same_platform(actual, platform) or (allow_index and is_index)
-                ):
-                    return image_id, ''
-            return None, stderr or stdout
+            if exit_code != 0:
+                return None, (stderr or stdout).strip() or f'inspect exited {exit_code}'
+
+            try:
+                info = json.loads(stdout)
+                image_id = info['Id']
+                os_name, arch = info['Os'], info['Architecture']
+                descriptor = info.get('Descriptor') or {}
+                media_type = descriptor.get('mediaType') or ''
+                descriptor_platform = descriptor.get('platform') or {}
+                variant = info.get('Variant') or ''
+                descriptor_variant = descriptor_platform.get('variant') or ''
+                if not all(isinstance(value, str) for value in (
+                    image_id, os_name, arch, media_type, variant, descriptor_variant,
+                )):
+                    raise ValueError
+            except (ValueError, TypeError, KeyError, AttributeError):
+                return None, 'invalid Docker image inspect response'
+
+            if not re.fullmatch(r'sha256:[0-9a-f]{64}', image_id):
+                return None, 'Docker image inspect did not return an immutable image ID'
+            if allow_index and media_type in IMAGE_INDEX_TYPES:
+                return image_id, ''
+
+            if (
+                descriptor_platform.get('os', os_name) != os_name
+                or descriptor_platform.get('architecture', arch) != arch
+                or (variant and descriptor_variant and variant != descriptor_variant)
+            ):
+                return None, 'conflicting platform metadata in Docker image inspect'
+
+            actual = f'{os_name}/{arch}'
+            if variant or descriptor_variant:
+                actual += '/' + (variant or descriptor_variant)
+            if same_platform(actual, platform):
+                return image_id, ''
+            return None, f'image platform is {actual}, expected {platform}'
 
         # Classic Docker moves the tag when another architecture is pulled.
         # Resolve the immutable ID while holding the same lock as other ALTS
@@ -301,7 +325,10 @@ class DockerRunner(BaseRunner):
             if exit_code != 0:
                 return None, f'Cannot pull {image} for {platform}: {stderr or stdout}'
             image_id, error = inspect('--platform', platform)
-            if not image_id:
+            if not image_id and (
+                'unknown flag: --platform' in error
+                or ('--platform' in error and 'requires API version' in error)
+            ):
                 # Docker 28.0 lacks platform-aware inspect. On the classic store
                 # inspect sees the image just pulled. On containerd it returns
                 # the index ID, and ContainerCreate selects the pulled platform.
