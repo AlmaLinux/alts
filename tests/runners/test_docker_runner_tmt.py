@@ -194,17 +194,49 @@ class TestInitContainer:
     @pytest.mark.parametrize(
         'cgroup_v2, docker_version, error',
         [
-            pytest.param(True, (0, '29.1.0'), None, id='supported'),
-            pytest.param(True, (0, '28.0.0'), None, id='minimal-docker'),
+            pytest.param(True, (0, '29.1.0', ''), None, id='supported'),
+            pytest.param(True, (0, 'v29.8.1', ''), None, id='prefixed'),
+            pytest.param(True, (0, 'v28.0.0', ''), None, id='minimum-prefixed'),
+            pytest.param(True, (0, 'v29.0.0-rc.1', ''), None, id='prerelease'),
             pytest.param(
-                False, (0, '29.1.0'), 'need cgroup v2', id='cgroup-v1',
+                True, (0, 'v29.8.1-1.el10', ''), None, id='package-release',
             ),
             pytest.param(
-                True, (0, '27.5.1'), r'need Docker >= 28\.0', id='old-docker',
+                True, (0, '29.8.1+azure', ''), None, id='build-metadata',
             ),
             pytest.param(
-                True, (1, 'Cannot connect'), 'Cannot get the Docker',
-                id='no-docker',
+                False, (0, 'v29.8.1', ''), 'need cgroup v2', id='cgroup-v1',
+            ),
+            pytest.param(
+                True,
+                (0, 'v27.5.1', ''),
+                r'need Docker >= 28\.0',
+                id='old-prefixed',
+            ),
+            pytest.param(
+                True, (0, 'version v29.8.1', ''), 'Cannot get the Docker',
+                id='invalid-prefix',
+            ),
+            pytest.param(
+                True, (0, 'v29.8oops', ''), 'Cannot get the Docker',
+                id='invalid-version',
+            ),
+            pytest.param(
+                True, (1, ' v29.8.1\n', ' daemon unavailable\n'),
+                'Cannot get the Docker server version: daemon unavailable$',
+                id='failed-cli-with-version-and-stderr',
+            ),
+            pytest.param(
+                True,
+                (1, 'Cannot connect', ''),
+                'Cannot get the Docker server version: Cannot connect$',
+                id='failed-cli-with-stdout',
+            ),
+            pytest.param(
+                True,
+                (1, '', ''),
+                'Cannot get the Docker server version: docker version exited 1$',
+                id='failed-cli-without-output',
             ),
         ],
     )
@@ -212,7 +244,7 @@ class TestInitContainer:
         self,
         monkeypatch: pytest.MonkeyPatch,
         cgroup_v2: bool,
-        docker_version: Tuple[int, str],
+        docker_version: Tuple[int, str, str],
         error: Optional[str],
     ):
         monkeypatch.setattr(
@@ -222,13 +254,19 @@ class TestInitContainer:
             if path == docker_runner.CGROUP_V2_CONTROLLERS_FILE
             else False,
         )
-        monkeypatch.setattr(
-            DockerRunner,
-            'get_docker_server_version',
-            staticmethod(lambda: docker_version),
-        )
+        calls = []
+
+        class DockerCLI:
+            def run(self, args, *, retcode):
+                assert args == ['version', '--format', '{{.Server.Version}}']
+                assert retcode is None
+                calls.append(args)
+                return docker_version
+
+        monkeypatch.setattr(docker_runner, 'local', {'docker': DockerCLI()})
         runner = make_runner(package_tests=PACKAGE_TESTS)
         result = runner.check_init_container_support()
+        assert len(calls) == int(cgroup_v2)
         if error:
             assert re.search(error, result)
         else:

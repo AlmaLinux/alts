@@ -220,16 +220,19 @@ class DockerRunner(BaseRunner):
         )
 
     @staticmethod
-    def get_docker_server_version() -> Tuple[int, str]:
-        exit_code, stdout, _ = local['docker'].run(
+    def get_docker_server_version() -> Tuple[int, str, str]:
+        exit_code, stdout, stderr = local['docker'].run(
             ['version', '--format', '{{.Server.Version}}'],
             retcode=None,
         )
-        return exit_code, stdout.strip()
+        return exit_code, stdout.strip(), stderr.strip()
 
     @staticmethod
     def parse_docker_version(version: str) -> Optional[Tuple[int, int]]:
-        match = re.match(r'(\d+)\.(\d+)', version)
+        match = re.fullmatch(
+            r'v?([0-9]+)\.([0-9]+)(?:\.[0-9]+)?(?:[-+~][0-9A-Za-z.+~_-]+)?',
+            version,
+        )
         if not match:
             return None
         return int(match.group(1)), int(match.group(2))
@@ -246,9 +249,12 @@ class DockerRunner(BaseRunner):
                 f'{CGROUP_V2_CONTROLLERS_FILE} does not exist, '
                 '/sys/fs/cgroup is not cgroup2fs'
             )
-        exit_code, version = self.get_docker_server_version()
+        exit_code, version, stderr = self.get_docker_server_version()
+        if exit_code != 0:
+            detail = stderr or version or f'docker version exited {exit_code}'
+            return f'Cannot get the Docker server version: {detail}'
         parsed = self.parse_docker_version(version)
-        if exit_code != 0 or not parsed:
+        if parsed is None:
             return f'Cannot get the Docker server version: {version}'
         if parsed < INIT_CONTAINER_MIN_DOCKER_VERSION:
             required = '.'.join(map(str, INIT_CONTAINER_MIN_DOCKER_VERSION))
