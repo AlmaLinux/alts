@@ -5,6 +5,7 @@ import logging
 import os
 import random
 import re
+import shlex
 import shutil
 import signal
 import tempfile
@@ -25,6 +26,8 @@ from typing import (
     Union,
 )
 
+import yaml
+
 from billiard.exceptions import SoftTimeLimitExceeded
 from filelock import FileLock
 from mako.lookup import TemplateLookup
@@ -42,9 +45,11 @@ from alts.shared.exceptions import (
     StopEnvironmentError,
     TerraformInitializationError,
     ThirdPartyTestError,
+    TmtTestsError,
     UninstallPackageError,
     WorkDirPreparationError,
 )
+from alts.shared.models import PackageTests
 from alts.shared.types import ImmutableDict
 from alts.shared.uploaders.base import BaseLogsUploader, UploadError
 from alts.shared.uploaders.pulp import PulpLogsUploader
@@ -52,6 +57,7 @@ from alts.shared.utils.asyncssh import AsyncSSHClient, LongRunSSHClient
 from alts.shared.utils.git_utils import (
     clone_gerrit_repo,
     clone_git_repo,
+    fetch_git_commit,
     git_reset_hard,
     prepare_gerrit_command,
 )
@@ -65,6 +71,35 @@ from alts.worker.executors.ansible import AnsibleExecutor
 from alts.worker.executors.bats import BatsExecutor
 from alts.worker.executors.command import CommandExecutor
 from alts.worker.executors.shell import ShellExecutor
+from alts.worker.tmt import (
+    TEST_ARTIFACTS_DIR,
+    TMT_RUN_DIR,
+    TMT_SECTION_NAME,
+    TMT_STAGE_NAME,
+    TMT_TESTS_DIR,
+    TmtResult,
+    build_tmt_command,
+    build_tmt_context,
+    count_outcomes,
+    extract_step_errors,
+    filter_discovered_tests,
+    find_internal_plans,
+    format_result_summary,
+    get_output_log,
+    has_test_skips,
+    get_tmt_test_key,
+    is_tmt_test_skipped,
+    make_result_keys,
+    parse_exported_plans,
+    parse_os_release,
+    parse_step_status,
+    plan_name_regex,
+    plan_had_no_tests,
+    read_discovered_tests,
+    read_output_tail,
+    read_plan_results,
+    tmt_exit_matches_results,
+)
 
 __all__ = [
     'BaseRunner',
@@ -80,6 +115,7 @@ THIRD_PARTY_SECTION_NAME = 'third_party'
 TESTS_SECTIONS_NAMES = (
     TESTS_SECTION_NAME,
     THIRD_PARTY_SECTION_NAME,
+    TMT_SECTION_NAME,
 )
 TF_INIT_LOCK_PATH = '/tmp/tf_init_lock'
 BASE_SYSTEM_INFO_COMMANDS: Dict[str, Tuple[str, ...]] = {
@@ -117,6 +153,14 @@ DetectExecutorResult = Type[Optional[Union[
 def get_third_party_test_key(test_file_name: str) -> str:
     """Name of a third party test in the artifacts and in the result."""
     return f'{THIRD_PARTY_SECTION_NAME}_test_{test_file_name}'
+
+
+def get_log_file_base_name(name: str) -> str:
+    """
+    Log file name for an artifact: tmt test names contain '/' and may
+    contain other characters that don't belong into a file name.
+    """
+    return re.sub(r'[^A-Za-z0-9._+-]+', '_', name).strip('_') or 'log'
 
 
 def command_decorator(
@@ -228,9 +272,11 @@ class BaseRunner(object):
         test_flavor: Optional[Dict[str, str]] = None,
         vm_alive: bool = False,
         verbose: bool = False,
+        package_tests: Optional[dict] = None,
     ):
         # Environment ID and working directory preparation
         self._task_id = task_id
+        self._package_tests = package_tests or {}
         self._task_is_aborted = task_is_aborted
         self._test_configuration = test_configuration or {}
         self._test_flavor = test_flavor or {}
@@ -299,6 +345,8 @@ class BaseRunner(object):
         self._stats = {}
         self._verbose = verbose
         self._skipped_third_party_tests = []
+        self._skipped_tmt_tests = []
+        self._tmt_report = {}
         self.package_channel = package_channel
         self.vm_alive = vm_alive
 
@@ -312,6 +360,25 @@ class BaseRunner(object):
     @property
     def skipped_third_party_tests(self) -> List[str]:
         return self._skipped_third_party_tests
+
+    @property
+    def skipped_tmt_tests(self) -> List[str]:
+        return self._skipped_tmt_tests
+
+    @property
+    def tmt_report(self) -> Dict[str, Any]:
+        """tmt stage details for the result: context, plans, counts."""
+        return self._tmt_report
+
+    @property
+    def tmt_is_needed(self) -> bool:
+        """The task runs the tmt tests stage (a component test task)."""
+        return bool(self._package_tests.get('tmt'))
+
+    @property
+    def init_container(self) -> bool:
+        """The environment is a container with systemd as PID 1."""
+        return False
 
     @property
     def uploaded_logs(self) -> Dict[str, str]:
@@ -336,7 +403,8 @@ class BaseRunner(object):
 
     @property
     def pytest_is_needed(self) -> bool:
-        return self._test_env.get('pytest_is_needed', True)
+        # tmt tasks don't run the integrity tests
+        return self._test_env.get('pytest_is_needed', not self.tmt_is_needed)
 
     @property
     def use_deprecated_ansible(self) -> bool:
@@ -724,6 +792,9 @@ class BaseRunner(object):
         exception_class=StartEnvironmentError,
     )
     def start_env(self):
+        return self._start_env()
+
+    def _start_env(self):
         self._logger.info(
             'Starting the environment %s...',
             self.env_name,
@@ -761,7 +832,18 @@ class BaseRunner(object):
             'ignore_ansible_install_errors': (
                 CONFIG.ignore_ansible_install_errors
             ),
+            'tmt_is_needed': self.tmt_is_needed,
+            'init_container': self.init_container,
         }
+        if (
+            self.tmt_is_needed
+            and self.dist_name == 'almalinux'
+            and self.dist_version.split('.')[0] == '8'
+            and CONFIG.tmt_el8_repository_url
+        ):
+            var_dict['tmt_el8_repository_url'] = CONFIG.tmt_el8_repository_url
+            if CONFIG.tmt_el8_repository_gpgkey:
+                var_dict['tmt_el8_repository_gpgkey'] = CONFIG.tmt_el8_repository_gpgkey
         dist_major_version = self.dist_version[0]
         if self.dist_name in CONFIG.rhel_flavors and dist_major_version in ('6', '7'):
             epel_release_url = CONFIG.epel_release_urls.get(dist_major_version)
@@ -787,8 +869,11 @@ class BaseRunner(object):
             'Running "ansible-playbook %s" command',
             cmd_args_str,
         )
+        timeout = CONFIG.provision_timeout
+        if self.tmt_is_needed:
+            timeout = max(timeout, CONFIG.tmt_provision_timeout)
         exit_code, out, err = self.run_ansible_command(
-            cmd_args, timeout=CONFIG.provision_timeout
+            cmd_args, timeout=timeout
         )
         if exit_code == COMMAND_TIMEOUT_EXIT_CODE:
             return 1, '', f'Provision has timed out: {out}\n{err}'
@@ -1493,6 +1578,474 @@ class BaseRunner(object):
             return 1, '', '\n'.join(errors)
         return 0, 'Third-party tests have passed', ''
 
+    def copy_to_env(
+        self,
+        local_path: str,
+        remote_path: str,
+    ) -> Tuple[int, str, str]:
+        """Copies a file or a directory into the environment."""
+        raise NotImplementedError
+
+    def copy_from_env(
+        self,
+        remote_path: str,
+        local_path: str,
+    ) -> Tuple[int, str, str]:
+        """Copies a file or a directory from the environment."""
+        raise NotImplementedError
+
+    def is_env_running(self) -> bool:
+        return True
+
+    def _tmt_context_args(self, context: Dict[str, str]) -> List[str]:
+        args = []
+        for key, value in context.items():
+            args.extend(['-c', f'{key}={value}'])
+        return args
+
+    def _install_tmt_build_packages(
+        self,
+        packages: List[str],
+        build_repo: Optional[str],
+        module: Optional[str] = None,
+    ) -> Tuple[int, str, str]:
+        if not build_repo or not any(repo['name'] == build_repo for repo in self.repositories):
+            return 1, '', 'No build repository for the requested RPMs'
+        expected = set(packages)
+        try:
+            arches = sorted({spec.rsplit('.', 1)[1] for spec in expected})
+        except IndexError:
+            return 1, '', 'Expected exact name-[epoch:]version-release.arch RPM specs'
+
+        self._logger.info('Installing the build packages for tmt tests')
+        if module:
+            code, out, err = self.exec_command(self.pkg_manager, 'module', 'enable', '-y', module)
+            if code:
+                return 1, out, f'Cannot enable module {module}: {err}'
+
+        code, out, err = self.exec_command('mkdir', '-p', TEST_ARTIFACTS_DIR)
+        if code:
+            return 1, out, f'Cannot create {TEST_ARTIFACTS_DIR}: {err}'
+        for attempt in range(1, 4):
+            code, out, err = self.exec_command(
+                self.pkg_manager, 'download', f'--repo={build_repo}',
+                f'--arch={",".join(arches)}', '--destdir', TEST_ARTIFACTS_DIR,
+                *packages,
+            )
+            if code == 0:
+                break
+            self._logger.warning('Attempt %d to download the build RPMs failed', attempt)
+            if attempt < 3:
+                time.sleep(random.randint(5, 10))
+        if code:
+            return 1, out, f'Cannot download the build RPMs from {build_repo}: {err}'
+
+        # Compare both exact NEVRA and RPM header identity. A preinstalled
+        # package of the same NEVRA may have come from another provider.
+        query_format = (
+            '%{NAME}-%|EPOCH?{%{EPOCH}:}:{}|%{VERSION}-%{RELEASE}.%{ARCH} '
+            '%|SHA256HEADER?{%{SHA256HEADER}}:{%{SHA1HEADER}}|\n'
+        )
+
+        def identities(output):
+            records = {}
+            for line in output.splitlines():
+                fields = line.split()
+                if len(fields) == 2:
+                    spec, digest = fields
+                    if re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', digest):
+                        records.setdefault(spec.replace('-0:', '-'), set()).add(digest)
+            return records
+
+        rpm_glob = f'{TEST_ARTIFACTS_DIR}/*.rpm'
+        code, out, err = self.exec_command(
+            'bash', '-c', f'rpm -qp --qf {shlex.quote(query_format)} {rpm_glob}',
+        )
+        downloaded = identities(out)
+        expected = {spec.replace('-0:', '-') for spec in expected}
+        if code or downloaded.keys() != expected or any(
+            len(digests) != 1 for digests in downloaded.values()
+        ):
+            return 1, out, (
+                f'Wrong build RPMs downloaded from {build_repo}. '
+                f'Missing: {", ".join(sorted(expected - downloaded.keys())) or "none"}. '
+                f'Unexpected: {", ".join(sorted(downloaded.keys() - expected)) or "none"}. '
+                f'{err}'
+            )
+
+        install_code, install_out, install_err = self.exec_command(
+            'bash', '-c', f'{self.pkg_manager} -y install {rpm_glob}',
+        )
+        code, out, err = self.exec_command('rpm', '-qa', '--qf', query_format)
+        installed = identities(out) if code == 0 else {}
+        missing = sorted(
+            spec for spec, digests in downloaded.items()
+            if not digests <= installed.get(spec, set())
+        )
+        self._tmt_report['installed_packages'] = sorted(expected - set(missing))
+        if install_code or code or missing:
+            return 1, install_out, (
+                'Cannot install and verify the requested build RPMs. '
+                f'Missing or different build artifact: {", ".join(missing) or "none"}. '
+                f'{install_err} {err}'
+            )
+        return 0, f'Installed build packages from {build_repo}: {", ".join(sorted(expected))}', ''
+
+    def _get_tmt_internal_plans(
+        self,
+        workdir: str,
+        context_args: List[str],
+        plans: List[str],
+        log: List[str],
+    ) -> Dict[str, str]:
+        exit_code, stdout, stderr = self.exec_command(
+            'tmt',
+            *context_args,
+            'plans',
+            'export',
+            '--how',
+            'yaml',
+            *[plan_name_regex(plan) for plan in plans],
+            workdir=workdir,
+        )
+        exported = []
+        if exit_code == 0:
+            try:
+                exported = parse_exported_plans(stdout)
+            except Exception as e:
+                log.append(f'Cannot parse "tmt plans export": {e}')
+        else:
+            log.append(f'"tmt plans export" has failed:\n{stderr}')
+        return find_internal_plans(plans, exported)
+
+    def _filter_tmt_discovery(
+        self,
+        plans: List[str],
+        skipped_tests: List[str],
+    ) -> Tuple[Dict[str, str], Dict[str, set]]:
+        """Apply skips to the saved run state before any tests can execute."""
+        errors = {}
+        excluded_names = {}
+        for plan in plans:
+            path = f'{TMT_RUN_DIR}{plan}/discover'
+            try:
+                code, status, _ = self.exec_command('cat', f'{path}/step.yaml')
+                if code or parse_step_status(status) != 'done':
+                    errors[plan] = 'discover failed'
+                    continue
+                code, text, err = self.exec_command('cat', f'{path}/tests.yaml')
+                if code:
+                    errors[plan] = f'Cannot read discovered tests: {err}'
+                    continue
+                selected, excluded = filter_discovered_tests(text, skipped_tests)
+            except (ValueError, yaml.YAMLError) as exc:
+                errors[plan] = str(exc)
+                continue
+            if excluded:
+                with tempfile.NamedTemporaryFile(mode='w', dir=self._work_dir) as filtered:
+                    yaml.safe_dump(selected, filtered)
+                    filtered.flush()
+                    code, _, err = self.copy_to_env(filtered.name, f'{path}/tests.yaml')
+                if code:
+                    errors[plan] = f'Cannot save skipped tests: {err}'
+                    continue
+                # Newer tmt writes pending results during discovery and
+                # retains them on resume. Rebuild them from the filtered list.
+                code, _, err = self.exec_command(
+                    'rm', '-f', f'{TMT_RUN_DIR}{plan}/execute/results.yaml',
+                )
+                if code:
+                    errors[plan] = f'Cannot reset pending tmt results: {err}'
+                    continue
+                excluded_names[plan] = {test.name for test in excluded}
+                for test in excluded:
+                    self._add_skipped_tmt_test(get_tmt_test_key(test.name))
+        return errors, excluded_names
+
+    @staticmethod
+    def _read_tmt_plan(
+        plan_dir: Path, plan: str, tmt_output: str,
+    ) -> Tuple[List[TmtResult], str]:
+        def status(step):
+            path = plan_dir / step / 'step.yaml'
+            return parse_step_status(path.read_text()) if path.is_file() else None
+
+        results = []
+        try:
+            if not plan_dir.is_dir():
+                return results, 'plan not run'
+            if status('discover') != 'done':
+                return results, 'discover failed'
+            results_file = plan_dir / 'execute' / 'results.yaml'
+            if results_file.is_file():
+                results = read_plan_results(results_file.read_text(), plan)
+            if not results and plan_had_no_tests(tmt_output, plan):
+                discovered = plan_dir / 'discover' / 'tests.yaml'
+                if discovered.is_file() and not read_discovered_tests(discovered.read_text()):
+                    return [], ''
+            steps = ['provision', 'prepare', 'execute', 'report', 'finish']
+            if (plan_dir / 'cleanup').is_dir():
+                steps.append('cleanup')
+            for step in steps:
+                if status(step) != 'done':
+                    return results, f'{step} failed'
+            if not results or any(result.result == 'pending' for result in results):
+                return results, 'execute has missing or pending results'
+        except (OSError, ValueError, TypeError, yaml.YAMLError) as exc:
+            return results, f'Cannot read tmt plan: {exc}'
+        return results, ''
+
+    def _add_skipped_tmt_test(self, key: str):
+        if key not in self._skipped_tmt_tests:
+            self._skipped_tmt_tests.append(key)
+
+    def _record_tmt_results(
+        self,
+        results: List[TmtResult],
+        local_run_dir: Path,
+    ):
+        section = self._artifacts.setdefault(TMT_SECTION_NAME, {})
+        reported = []
+        for key, result in zip(make_result_keys(results), results):
+            if result.skipped:
+                self._add_skipped_tmt_test(key)
+                continue
+            output = ''
+            output_log = get_output_log(result)
+            if output_log:
+                output_path = Path(
+                    local_run_dir,
+                    result.plan.lstrip('/'),
+                    'execute',
+                    output_log,
+                )
+                if output_path.is_file():
+                    output = output_path.read_text(errors='replace')
+            summary = format_result_summary(result, read_output_tail(output))
+            section[key] = {
+                'exit_code': 0 if result.success else 1,
+                'stdout': format_result_summary(result) + '\n\n' + output,
+                'stderr': '',
+                'tmt': {
+                    'name': result.name,
+                    'plan': result.plan,
+                    'result': result.result,
+                    'duration': result.duration,
+                    'note': result.note,
+                    'summary': self.redact(summary),
+                },
+            }
+            reported.append(result)
+        return reported
+
+    def _run_tmt_tests(
+        self,
+        package_tests: PackageTests,
+        skipped_tests: List[str],
+        module: Optional[str],
+    ) -> Tuple[int, str, str]:
+        tmt_config = package_tests.tmt
+        report = self._tmt_report
+        report.update({
+            'url': package_tests.url,
+            'commit': package_tests.commit,
+        })
+        log = [f'Tests: {package_tests.url} at {package_tests.commit}']
+        requested = list(dict.fromkeys(tmt_config.plans)) if tmt_config else []
+        plan_reports = {
+            plan: {'name': plan, 'error': 'plan not run'}
+            for plan in requested
+        }
+        report['plans'] = list(plan_reports.values())
+        report['counts'] = {}
+        if not tmt_config or not tmt_config.plans:
+            log.append('No tmt plans to run')
+            return 1, '\n'.join(log), 'No tmt plans were requested'
+
+        def fail_before_run(error: str) -> Tuple[int, str, str]:
+            for entry in plan_reports.values():
+                entry['error'] = self.redact(error)
+            return 1, '\n'.join(log), error
+
+        repo_path, error = fetch_git_commit(
+            package_tests.url,
+            package_tests.commit,
+            Path(self._work_dir, 'tmt_tests'),
+            self._logger,
+        )
+        if not repo_path:
+            return fail_before_run(error)
+        remote_src = f'{TMT_TESTS_DIR}/{repo_path.name}'
+        self.exec_command('mkdir', '-p', TMT_TESTS_DIR)
+        exit_code, _, stderr = self.copy_to_env(str(repo_path), remote_src)
+        if exit_code != 0:
+            return fail_before_run(f'Cannot copy the tests into the environment:\n{stderr}')
+
+        if package_tests.packages:
+            exit_code, stdout, stderr = self._install_tmt_build_packages(
+                package_tests.packages, package_tests.build_repository, module=module,
+            )
+            log.append(stdout)
+            if exit_code != 0:
+                return fail_before_run(stderr)
+
+        _, os_release, _ = self.exec_command('cat', '/etc/os-release')
+        context, ignored_keys = build_tmt_context(
+            parse_os_release(os_release),
+            self.dist_version,
+            self.dist_arch,
+            tmt_config.context,
+        )
+        report['context'] = context
+        context_args = self._tmt_context_args(context)
+        log.append(
+            'tmt context: '
+            + ' '.join(f'{key}={value}' for key, value in context.items())
+        )
+        if ignored_keys:
+            log.append(
+                'Context set by ALTS, ignored in the request: '
+                + ', '.join(ignored_keys)
+            )
+
+        internal_plans = self._get_tmt_internal_plans(
+            remote_src,
+            context_args,
+            tmt_config.plans,
+            log,
+        )
+        report['excluded_plans'] = [
+            {'name': plan, 'reason': self.redact(reason)}
+            for plan, reason in internal_plans.items()
+        ]
+        for plan, reason in internal_plans.items():
+            plan_reports[plan]['error'] = self.redact(f'excluded: {reason}')
+            log.append(f'Plan {plan} is not run: {reason}')
+        plans = [plan for plan in requested if plan not in internal_plans]
+        if not plans:
+            return 1, '\n'.join(log), 'All requested tmt plans were excluded'
+
+        _, tmt_help, tmt_help_err = self.exec_command('tmt', '--help')
+        command_options = {
+            'environment': tmt_config.environment,
+            'test_filter': tmt_config.filter,
+            'feeling_safe': '--feeling-safe' in tmt_help + tmt_help_err,
+            'timeout': CONFIG.tmt_exec_timeout,
+        }
+        excluded_names = {}
+        if has_test_skips(skipped_tests):
+            # Resume the exact same run. Both supported tmt versions load the
+            # completed discover step from tests.yaml instead of discovering
+            # again, so duplicate names in different phases remain distinct.
+            discover_code, discover_out, discover_err = self.exec_command(
+                *build_tmt_command(plans, context, discover_only=True, **command_options),
+                workdir=remote_src,
+                timeout=CONFIG.tmt_exec_timeout + 300,
+            )
+            filter_errors, excluded_names = self._filter_tmt_discovery(plans, skipped_tests)
+            if discover_code or filter_errors:
+                report['tmt_exit_code'] = discover_code
+                for plan, error in filter_errors.items():
+                    details = extract_step_errors(f'{discover_out}\n{discover_err}', plan)
+                    plan_reports[plan]['error'] = self.redact(
+                        f'{error}: {details[0]}' if details else error,
+                    )
+                log.extend(['tmt discovery output:', discover_out, discover_err])
+                return 1, '\n'.join(log), 'Cannot apply tmt skips before execution'
+            if self._skipped_tmt_tests:
+                log.append('Skipped tests:')
+                log.extend(f'  {key}' for key in self._skipped_tmt_tests)
+
+        cmd = build_tmt_command(plans, context, **command_options)
+        log.append(f'Command: {" ".join(shlex.quote(arg) for arg in cmd)}')
+        self._logger.info('Running tmt tests on %s', self.env_name)
+        try:
+            tmt_exit_code, tmt_stdout, tmt_stderr = self.exec_command(
+                *cmd,
+                workdir=remote_src,
+                timeout=CONFIG.tmt_exec_timeout + 300,
+            )
+        except ProcessTimedOut:
+            tmt_exit_code, tmt_stdout, tmt_stderr = (
+                COMMAND_TIMEOUT_EXIT_CODE, '', 'tmt has timed out',
+            )
+        report['tmt_exit_code'] = tmt_exit_code
+        log.append(f'tmt exit code: {tmt_exit_code}')
+        env_running = self.is_env_running()
+        if not env_running:
+            log.append(
+                'The environment has stopped during the tmt run, '
+                'probably a test rebooted it'
+            )
+
+        local_run_dir = Path(self._work_dir, 'tmt_run')
+        exit_code, _, stderr = self.copy_from_env(TMT_RUN_DIR, str(local_run_dir))
+        log.extend(['', 'tmt output:', tmt_stdout, tmt_stderr])
+        if exit_code:
+            return 1, '\n'.join(log), f'Cannot copy the tmt run directory: {stderr}'
+
+        results = []
+        tmt_output = f'{tmt_stdout}\n{tmt_stderr}'
+        for plan in plans:
+            plan_dir = local_run_dir / plan.lstrip('/')
+            plan_results, error = self._read_tmt_plan(plan_dir, plan, tmt_output)
+            if any(
+                result.name in excluded_names.get(plan, ())
+                or is_tmt_test_skipped(result.name, skipped_tests)
+                for result in plan_results
+            ):
+                error = 'A test excluded from this plan was reported by tmt'
+            results.extend(plan_results)
+            entry = plan_reports[plan]
+            if error:
+                details = extract_step_errors(tmt_output, plan, error.split()[0])
+                entry['error'] = self.redact(f'{error}: {details[0]}' if details else error)
+            else:
+                entry.pop('error')
+                entry['counts'] = count_outcomes(plan_results)
+
+        reported = self._record_tmt_results(results, local_run_dir)
+        report['counts'] = count_outcomes(reported)
+        errors = [
+            f'{entry["name"]}: {entry["error"]}'
+            for entry in report['plans'] if 'error' in entry
+        ]
+        if not env_running:
+            errors.append('The environment stopped during tmt')
+        if not tmt_exit_matches_results(tmt_exit_code, results):
+            errors.append(f'tmt exit code {tmt_exit_code} is not explained by the test results')
+        log.append('Results:')
+        log.extend(f'  {entry["name"]}: {entry.get("counts", entry.get("error"))}'
+                   for entry in report['plans'])
+        return int(bool(errors)), '\n'.join(log), '\n'.join(errors)
+
+    @command_decorator(
+        TMT_STAGE_NAME,
+        'tmt tests stage has failed',
+        exception_class=TmtTestsError,
+    )
+    def run_tmt_tests(
+        self,
+        package_tests: Union[dict, PackageTests],
+        skipped_tests: Optional[List[str]] = None,
+        module: Optional[str] = None,
+    ):
+        """
+        Runs the tmt plans of tests/<pkg> (ALTS-5). A failed tmt test
+        doesn't fail the stage, it's reported in the "tmt" section;
+        the stage fails only if it is broken itself: the tests can't be
+        fetched, a plan has no results.
+        """
+        if isinstance(package_tests, dict):
+            package_tests = PackageTests(**package_tests)
+        try:
+            return self._run_tmt_tests(package_tests, skipped_tests or [], module)
+        except SoftTimeLimitExceeded:
+            raise
+        except Exception:
+            self._logger.exception('tmt tests stage has failed')
+            return 1, '', traceback.format_exc()
+
     def publish_artifacts_to_storage(self):
         # Should upload artifacts from artifacts directory to preferred
         # artifacts storage (S3, Minio, etc.)
@@ -1509,7 +2062,7 @@ class BaseRunner(object):
         def write_to_file(file_base_name: str, artifacts_section: dict):
             log_file_path = os.path.join(
                 self._artifacts_dir,
-                f'{file_base_name}_{self._task_id}.log',
+                f'{get_log_file_base_name(file_base_name)}_{self._task_id}.log',
             )
             with open(log_file_path, 'wb') as fd:
                 stdout_ = replace_host_name(artifacts_section["stdout"])
@@ -1714,6 +2267,7 @@ class GenericVMRunner(BaseRunner):
         test_flavor: Optional[Dict[str, str]] = None,
         vm_alive: bool = False,
         verbose: bool = False,
+        package_tests: Optional[dict] = None,
     ):
         super().__init__(
             task_id,
@@ -1727,6 +2281,7 @@ class GenericVMRunner(BaseRunner):
             test_configuration=test_configuration,
             test_flavor=test_flavor,
             verbose=verbose,
+            package_tests=package_tests,
         )
         self._tests_dir = CONFIG.tests_base_dir
         self._ssh_client: Optional[Union[AsyncSSHClient, LongRunSSHClient]] = None

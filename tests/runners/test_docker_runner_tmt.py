@@ -1,0 +1,858 @@
+import ast
+import re
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+import pytest
+import yaml
+from threading import Event, Thread
+
+from alts.shared.exceptions import TmtTestsError
+from alts.worker import CONFIG
+from alts.worker.runners import DockerRunner
+from alts.worker.runners import base as base_runner
+from alts.worker.runners import docker as docker_runner
+
+COMMIT = 'a' * 40
+PACKAGE_TESTS = {
+    'url': 'https://git.almalinux.org/tests/chrony.git',
+    'commit': COMMIT,
+    'tmt': {
+        'plans': ['/plans/tier1/public', '/plans/tier1/internal'],
+        'context': {'component': 'chrony'},
+    },
+}
+PUBLIC_TESTS = dict(PACKAGE_TESTS, tmt={'plans': ['/plans/tier1/public']})
+RESULTS_YAML = """
+- name: /Sanity/basic
+  result: pass
+  duration: '00:00:05'
+  log:
+    - data/guest/default-0/Sanity/basic-1/output.txt
+- name: /Sanity/broken
+  result: fail
+  note: [failed in the test phase]
+  log:
+    - data/guest/default-0/Sanity/broken-1/output.txt
+- name: /Sanity/warned
+  result: warn
+- name: /Sanity/upstream-skip
+  result: skip
+"""
+
+
+def task_is_aborted():
+    return False
+
+
+@pytest.fixture(autouse=True)
+def no_env_cleanup(monkeypatch: pytest.MonkeyPatch):
+    # BaseRunner.__del__ destroys the environment of a runner that has
+    # a working directory
+    monkeypatch.setattr(base_runner.BaseRunner, '__del__', lambda self: None)
+
+
+def make_runner(
+    dist_version: str = '9',
+    package_tests: Optional[dict] = None,
+    dist_name: str = 'almalinux',
+    work_dir: Optional[Path] = None,
+    dist_arch: str = 'x86_64',
+) -> DockerRunner:
+    runner = DockerRunner(
+        'task_id',
+        task_is_aborted,
+        dist_name,
+        dist_version,
+        dist_arch=dist_arch,
+        package_tests=package_tests,
+    )
+    if work_dir:
+        runner._work_dir = str(work_dir)
+    return runner
+
+
+EL8_FMF_REPO = 'https://example.org/ALTS-almalinux-8-$basearch-dr/'
+EL8_FMF_KEY = 'https://example.org/RPM-GPG-KEY-ALTS'
+
+
+@pytest.mark.parametrize(
+    'distro, version, package_tests, repo_url, key, extra_vars',
+    [
+        pytest.param(
+            'almalinux', '8.10', PUBLIC_TESTS, EL8_FMF_REPO, EL8_FMF_KEY,
+            {'tmt_el8_repository_url': EL8_FMF_REPO, 'tmt_el8_repository_gpgkey': EL8_FMF_KEY},
+            id='el8-tmt-custom-key',
+        ),
+        pytest.param(
+            'almalinux', '8', PUBLIC_TESTS, EL8_FMF_REPO, None,
+            {'tmt_el8_repository_url': EL8_FMF_REPO}, id='el8-tmt-default-key',
+        ),
+        pytest.param(
+            'almalinux', '8', PUBLIC_TESTS, None, EL8_FMF_KEY, {}, id='el8-tmt-no-repo',
+        ),
+        pytest.param(
+            'almalinux', '8', None, EL8_FMF_REPO, EL8_FMF_KEY, {}, id='el8-ordinary-task',
+        ),
+        pytest.param(
+            'almalinux', '9', PUBLIC_TESTS, EL8_FMF_REPO, EL8_FMF_KEY, {}, id='el9-tmt',
+        ),
+        pytest.param(
+            'centos', '8', PUBLIC_TESTS, EL8_FMF_REPO, EL8_FMF_KEY, {}, id='non-almalinux',
+        ),
+    ],
+)
+def test_el8_fmf_repository_provision_vars(
+    tmp_path, monkeypatch, distro, version, package_tests, repo_url, key, extra_vars,
+):
+    runner = make_runner(version, package_tests, dist_name=distro, work_dir=tmp_path)
+    monkeypatch.setattr(CONFIG, 'tmt_el8_repository_url', repo_url)
+    monkeypatch.setattr(CONFIG, 'tmt_el8_repository_gpgkey', key)
+    commands = []
+
+    def run(args, **kwargs):
+        commands.append(args)
+        return 0, '', ''
+
+    monkeypatch.setattr(runner, 'run_ansible_command', run)
+    assert runner.initial_provision()[0] == 0
+    (args,) = commands
+    variables = ast.literal_eval(args[args.index('-e') + 1])
+    assert {k: v for k, v in variables.items() if k.startswith('tmt_el8_')} == extra_vars
+    assert variables['repositories'] == []
+
+
+class TestInitContainer:
+    @pytest.mark.parametrize(
+        'package_tests',
+        [
+            pytest.param(PACKAGE_TESTS, id='tmt-task'),
+            pytest.param(None, id='package-task'),
+            pytest.param(
+                {'url': 'https://x/y.git', 'commit': COMMIT},
+                id='package-tests-without-tmt',
+            ),
+        ],
+    )
+    @pytest.mark.parametrize(
+        'dist_version, dist_arch, image, platform',
+        [
+            pytest.param(
+                '9', 'x86_64', 'almalinux/9-init:9', 'linux/amd64', id='9',
+            ),
+            pytest.param(
+                '9', 'i686', 'almalinux/9-init:9', 'linux/386', id='9-i686',
+            ),
+            pytest.param(
+                '8.10', 'aarch64', 'almalinux/8-init:8', 'linux/arm64/v8',
+                id='8.10',
+            ),
+            pytest.param(
+                '10-kitten', 'x86_64_v2', 'almalinux/10-kitten-init:10-kitten',
+                'linux/amd64/v2', id='kitten-x86_64_v2',
+            ),
+        ],
+    )
+    def test_render_init_container(
+        self,
+        tmp_path: Path,
+        dist_version: str,
+        dist_arch: str,
+        image: str,
+        platform: str,
+        package_tests: Optional[dict],
+    ):
+        """
+        Every docker task, tmt or not, runs in the init image of
+        docker_images (tests/tests_config.yaml) with the init flags. The
+        container asks for the platform of the task: x86_64 and i686
+        tasks share a multi-platform tag.
+        """
+        runner = DockerRunner(
+            'task_id',
+            task_is_aborted,
+            'almalinux',
+            dist_version,
+            dist_arch=dist_arch,
+            package_tests=package_tests,
+        )
+        runner._work_dir = str(tmp_path)
+        assert runner.init_container
+        runner._render_tf_main_file()
+        tf = Path(tmp_path, 'docker.tf').read_text()
+        assert runner.docker_image == image
+        assert 'image = var.image_id' in tf
+        assert 'resource "docker_image"' not in tf
+        assert f'  platform = "{platform}"' in tf
+        assert 'cgroupns_mode = "private"' in tf
+        assert 'security_opts = ["writable-cgroups=true"]' in tf
+        assert re.search(r'tmpfs = \{\s*"/run" = ""\s*"/run/lock" = ""\s*\}', tf)
+        assert 'command' not in tf
+        assert 'privileged =' not in tf
+
+    @pytest.mark.parametrize(
+        'cgroup_v2, docker_version, error',
+        [
+            pytest.param(True, (0, '29.1.0'), None, id='supported'),
+            pytest.param(True, (0, '28.0.0'), None, id='minimal-docker'),
+            pytest.param(
+                False, (0, '29.1.0'), 'need cgroup v2', id='cgroup-v1',
+            ),
+            pytest.param(
+                True, (0, '27.5.1'), r'need Docker >= 28\.0', id='old-docker',
+            ),
+            pytest.param(
+                True, (1, 'Cannot connect'), 'Cannot get the Docker',
+                id='no-docker',
+            ),
+        ],
+    )
+    def test_check_init_container_support(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        cgroup_v2: bool,
+        docker_version: Tuple[int, str],
+        error: Optional[str],
+    ):
+        monkeypatch.setattr(
+            docker_runner.os.path,
+            'exists',
+            lambda path: cgroup_v2
+            if path == docker_runner.CGROUP_V2_CONTROLLERS_FILE
+            else False,
+        )
+        monkeypatch.setattr(
+            DockerRunner,
+            'get_docker_server_version',
+            staticmethod(lambda: docker_version),
+        )
+        runner = make_runner(package_tests=PACKAGE_TESTS)
+        result = runner.check_init_container_support()
+        if error:
+            assert re.search(error, result)
+        else:
+            assert result is None
+
+    @pytest.mark.parametrize(
+        'package_tests',
+        [
+            pytest.param(PACKAGE_TESTS, id='tmt-task'),
+            pytest.param(None, id='package-task'),
+        ],
+    )
+    def test_start_env_fails_without_support(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        package_tests: Optional[dict],
+    ):
+        monkeypatch.setattr(
+            DockerRunner,
+            'check_init_container_support',
+            lambda self: 'Init containers need cgroup v2',
+        )
+        runner = make_runner(package_tests=package_tests, work_dir=tmp_path)
+        with pytest.raises(Exception, match='Cannot start environment'):
+            runner.start_env()
+        assert runner.artifacts['start_environment'] == {
+            'exit_code': 1,
+            'stdout': '',
+            'stderr': 'Init containers need cgroup v2',
+        }
+
+
+    @pytest.mark.parametrize('descriptor', ['', 'application/vnd.oci.image.index.v1+json'])
+    def test_docker_28_fallback(self, monkeypatch, tmp_path, descriptor):
+        image_id = 'sha256:' + 'a' * 64
+        calls = []
+
+        def run_docker(*args, timeout=None):
+            calls.append(args)
+            if '--platform' in args and args[:2] == ('image', 'inspect'):
+                return 125, '', 'unknown flag: --platform'
+            if args[0] == 'pull':
+                return 0, '', ''
+            actual = 'linux/amd64' if descriptor else 'linux/386'
+            return 0, f'{image_id} {actual} {descriptor}', ''
+
+        monkeypatch.setattr(DockerRunner, 'run_docker', staticmethod(run_docker))
+        monkeypatch.setattr(docker_runner, 'IMAGE_RESOLUTION_LOCK', str(tmp_path / 'lock'))
+        assert make_runner(dist_arch='i686')._resolve_image_id('linux/386') == (image_id, '')
+        assert ('pull', '--platform', 'linux/386', 'almalinux/9-init:9') in calls
+
+    def test_docker_28_rejects_wrong_classic_platform(self, monkeypatch, tmp_path):
+        def run_docker(*args, timeout=None):
+            if args[0] == 'pull':
+                return 0, '', ''
+            return 0, f'sha256:{"a" * 64} linux/amd64', ''
+
+        monkeypatch.setattr(DockerRunner, 'run_docker', staticmethod(run_docker))
+        monkeypatch.setattr(docker_runner, 'IMAGE_RESOLUTION_LOCK', str(tmp_path / 'lock'))
+        image_id, error = make_runner(dist_arch='i686')._resolve_image_id('linux/386')
+        assert image_id is None
+        assert 'Cannot resolve' in error
+
+    def test_classic_store_retag_between_resolution_and_apply(self, monkeypatch, tmp_path):
+        images = {'linux/amd64': 'sha256:' + 'a' * 64, 'linux/386': 'sha256:' + 'b' * 64}
+        tag = 'linux/amd64'
+        ready, retagged = Event(), Event()
+        applied = []
+
+        def docker(*args, timeout=None):
+            nonlocal tag
+            platform = args[args.index('--platform') + 1]
+            if args[0] == 'pull':
+                tag = platform
+                return 0, '', ''
+            return (0, f'{images[tag]} {tag}', '') if tag == platform else (1, '', '')
+
+        def apply(runner):
+            if runner.dist_arch == 'i686':
+                ready.set()
+                assert retagged.wait(5)
+            else:
+                retagged.set()
+            tfvars = Path(runner._work_dir, 'docker.auto.tfvars').read_text()
+            applied.append((runner.dist_arch, tfvars, tag))
+            return 0, '', ''
+
+        monkeypatch.setattr(docker_runner, 'IMAGE_RESOLUTION_LOCK', str(tmp_path / 'lock'))
+        monkeypatch.setattr(DockerRunner, 'run_docker', staticmethod(docker))
+        monkeypatch.setattr(DockerRunner, 'check_init_container_support', lambda self: None)
+        monkeypatch.setattr(base_runner.BaseRunner, '_start_env', apply)
+        amd64, i686 = tmp_path / 'amd64', tmp_path / 'i686'
+        amd64.mkdir()
+        i686.mkdir()
+        runner = make_runner(dist_arch='i686', work_dir=i686)
+        first = Thread(target=runner._start_env)
+        first.start()
+        try:
+            assert ready.wait(5)
+            assert make_runner(dist_arch='x86_64', work_dir=amd64)._start_env()[0] == 0
+        finally:
+            first.join(5)
+        assert not first.is_alive()
+        assert sorted(applied) == [
+            ('i686', f'image_id = "{images["linux/386"]}"\n', 'linux/amd64'),
+            ('x86_64', f'image_id = "{images["linux/amd64"]}"\n', 'linux/amd64'),
+        ]
+
+    def test_start_env_fails_without_the_image(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ):
+        monkeypatch.setattr(
+            DockerRunner, 'check_init_container_support', lambda self: None,
+        )
+        monkeypatch.setattr(
+            DockerRunner,
+            'run_docker',
+            staticmethod(lambda *args, timeout=None: (1, '', 'no network')),
+        )
+        runner = make_runner(dist_arch='i686', work_dir=tmp_path)
+        with pytest.raises(Exception, match='Cannot start environment'):
+            runner.start_env()
+        assert runner.artifacts['start_environment']['stderr'] == (
+            'Cannot pull almalinux/9-init:9 for linux/386: no network'
+        )
+
+DISCOVERED_YAML = (
+    '- name: /Sanity/basic\n  discover-phase: default-0\n'
+    '- name: /Sanity/reboot\n  discover-phase: default-0\n'
+    '- name: /Sanity/reboot-other\n  discover-phase: default-0\n'
+)
+
+
+class FakeDockerRunner(DockerRunner):
+    """Runs the tmt stage against a fake environment."""
+
+    discovered_yaml = DISCOVERED_YAML
+    # tmt run: exit code and output; status of discover/step.yaml by plan
+    tmt_run = (1, 'tmt output', '')
+    discover_status: Dict[str, str] = {}
+    incomplete_step = None
+
+    def __init__(self, *args, results: Dict[str, str], tmt_help: str,
+                 env_running: bool = True, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.commands: List[Tuple[str, ...]] = []
+        self.copied_to_env: List[Tuple[str, str]] = []
+        self.filtered = {}
+        self.results = results
+        self.tmt_help = tmt_help
+        self.env_running = env_running
+
+    def exec_command(self, *args, workdir=None, timeout=None):
+        self.commands.append(tuple(args))
+        args = list(args)
+        if args[0] == 'timeout':
+            args = args[3:]
+        if args[:2] == ['cat', '/etc/os-release']:
+            return 0, 'NAME="AlmaLinux"\nVERSION_ID="9.7"\n', ''
+        if args[:2] == ['tmt', '--help']:
+            return 0, self.tmt_help, ''
+        if args[0] == 'tmt' and 'export' in args:
+            return 0, (
+                '- name: /plans/tier1/public\n'
+                '  discover: {how: fmf, filter: "tier: 1"}\n'
+            ), ''
+        if args[0] == 'cat' and args[1].endswith('/discover/step.yaml'):
+            return 0, 'status: done\n', ''
+        if args[0] == 'cat' and args[1].endswith('/discover/tests.yaml'):
+            return 0, self.discovered_yaml, ''
+        if args[0] == 'tmt' and 'provision' in args:
+            return self.tmt_run
+        if args[0] == 'rpm' or (args[0] == 'bash' and 'rpm -qp' in args[2]):
+            return 0, f'chrony-4.6-1.el9.x86_64 {"a" * 64}\n', ''
+        return 0, '', ''
+
+    def copy_to_env(self, local_path: str, remote_path: str):
+        if remote_path.endswith('tests.yaml'):
+            self.filtered[remote_path] = yaml.safe_load(Path(local_path).read_text())
+        else:
+            self.copied_to_env.append((local_path, remote_path))
+        return 0, '', ''
+
+    def copy_from_env(self, remote_path: str, local_path: str):
+        for plan, text in self.results.items():
+            root = Path(local_path, plan.lstrip('/'))
+            step = root / 'discover' / 'step.yaml'
+            step.parent.mkdir(parents=True)
+            step.write_text(f'status: {self.discover_status.get(plan, "done")}\n')
+            discovered = self.discovered_yaml if yaml.safe_load(text) else '[]'
+            (step.parent / 'tests.yaml').write_text(discovered)
+            plan_dir = root / 'execute'
+            for step_name in ('provision', 'prepare', 'execute', 'report', 'finish'):
+                if not yaml.safe_load(text):
+                    break
+                step = root / step_name / 'step.yaml'
+                step.parent.mkdir(parents=True)
+                step.write_text(f'status: {"todo" if step_name == self.incomplete_step else "done"}\n')
+            plan_dir.mkdir(parents=True, exist_ok=True)
+            Path(plan_dir, 'results.yaml').write_text(text)
+            output = Path(
+                plan_dir,
+                'data/guest/default-0/Sanity/broken-1/output.txt',
+            )
+            output.parent.mkdir(parents=True, exist_ok=True)
+            output.write_text('line 1\nline 2\n:: [ FAIL ] :: broken\n')
+        return 0, '', ''
+
+    def is_env_running(self) -> bool:
+        return self.env_running
+
+
+def make_fake_runner(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    results: Dict[str, str],
+    tmt_help: str = 'Options:\n  --feeling-safe  ...',
+    env_running: bool = True,
+    package_tests: Optional[dict] = None,
+) -> FakeDockerRunner:
+    repo = Path(tmp_path, 'tmt_tests', 'chrony')
+
+    def fetch_git_commit(url, commit, work_dir, logger):
+        assert (url, commit) == (PACKAGE_TESTS['url'], COMMIT)
+        repo.mkdir(parents=True)
+        return repo, ''
+
+    monkeypatch.setattr(base_runner, 'fetch_git_commit', fetch_git_commit)
+    runner = FakeDockerRunner(
+        'task_id',
+        task_is_aborted,
+        'almalinux',
+        '9',
+        package_tests=package_tests or PACKAGE_TESTS,
+        results=results,
+        tmt_help=tmt_help,
+        repositories=[{'name': 'build-br', 'url': 'https://example.com/build/'}],
+        env_running=env_running,
+    )
+    runner._work_dir = str(tmp_path)
+    return runner
+
+
+def get_tmt_command(runner: FakeDockerRunner) -> List[str]:
+    commands = [
+        list(cmd) for cmd in runner.commands
+        if 'tmt' in cmd and 'provision' in cmd
+    ]
+    assert len(commands) == 1
+    return commands[0]
+
+
+class TestRunTmtTests:
+    def test_run_tmt_tests(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        package_tests = dict(
+            PACKAGE_TESTS,
+            packages=['chrony-4.6-1.el9.x86_64'],
+            build_repository='build-br',
+        )
+        runner = make_fake_runner(
+            tmp_path,
+            monkeypatch,
+            {'/plans/tier1/public': RESULTS_YAML},
+            package_tests=package_tests,
+        )
+        with pytest.raises(TmtTestsError):
+            runner.run_tmt_tests(
+                package_tests,
+                skipped_tests=['uninstall_package', 'tmt_test_/Sanity/reboot'],
+                module='chrony:stable:121',
+            )
+        assert runner.copied_to_env == [
+            (str(Path(tmp_path, 'tmt_tests', 'chrony')),
+             '/var/tmp/tmt-tests/chrony'),
+        ]
+        enable = ('dnf', 'module', 'enable', '-y', 'chrony:stable:121')
+        download = ('dnf', 'download', '--repo=build-br', '--arch=x86_64',
+                    '--destdir', '/var/share/test-artifacts', 'chrony-4.6-1.el9.x86_64')
+        assert runner.commands.index(enable) < runner.commands.index(download)
+        cmd = get_tmt_command(runner)
+        assert cmd[:4] == ['timeout', '--kill-after=60',
+                           str(CONFIG.tmt_exec_timeout), 'tmt']
+        assert '--feeling-safe' in cmd
+        assert cmd[cmd.index('-c') + 1] == (
+            'distro=almalinux-9.7,centos-stream-9,rhel-9.7'
+        )
+        assert 'component=chrony' in cmd
+        # The internal plan is not run, the skipped test is left out
+        # of the tmt run
+        assert cmd[cmd.index('plans'):] == ['plans', '--name', '^/plans/tier1/public$']
+        selected, = runner.filtered.values()
+        assert [item['name'] for item in selected if item.get('enabled', True)] == ['/Sanity/basic', '/Sanity/reboot-other']
+
+        assert runner.skipped_tmt_tests == [
+            'tmt_test_/Sanity/reboot',
+            'tmt_test_/Sanity/upstream-skip',
+        ]
+        tmt = runner.artifacts['tmt']
+        assert sorted(tmt) == [
+            'tmt_test_/Sanity/basic',
+            'tmt_test_/Sanity/broken',
+            'tmt_test_/Sanity/warned',
+        ]
+        broken = tmt['tmt_test_/Sanity/broken']
+        assert broken['exit_code'] == 1
+        assert ':: [ FAIL ] :: broken' in broken['stdout']
+        assert broken['tmt'] == {
+            'name': '/Sanity/broken',
+            'plan': '/plans/tier1/public',
+            'result': 'fail',
+            'duration': '',
+            'note': 'failed in the test phase',
+            'summary': (
+                'Result: fail\nPlan: /plans/tier1/public\n'
+                'Note: failed in the test phase\n\n'
+                'line 1\nline 2\n:: [ FAIL ] :: broken'
+            ),
+        }
+        assert tmt['tmt_test_/Sanity/warned']['exit_code'] == 0
+        assert tmt['tmt_test_/Sanity/basic']['exit_code'] == 0
+        assert runner.tmt_report == {
+            'url': PACKAGE_TESTS['url'],
+            'commit': COMMIT,
+            'installed_packages': ['chrony-4.6-1.el9.x86_64'],
+            'context': {
+                'distro': 'almalinux-9.7,centos-stream-9,rhel-9.7',
+                'arch': 'x86_64',
+                'initiator': 'albs',
+                'component': 'chrony',
+            },
+            'excluded_plans': [
+                {'name': '/plans/tier1/internal', 'reason': 'internal plan'},
+            ],
+            'tmt_exit_code': 1,
+            'plans': [
+                {
+                    'name': '/plans/tier1/public',
+                    'counts': {'pass': 1, 'fail': 1, 'warn': 1, 'skip': 1},
+                },
+                {'name': '/plans/tier1/internal', 'error': 'excluded: internal plan'},
+            ],
+            'counts': {'pass': 1, 'fail': 1, 'warn': 1},
+        }
+        assert runner.artifacts['tmt_tests']['exit_code'] == 1
+
+    @pytest.mark.parametrize(
+        'skip_rule',
+        [
+            'tmt_test_/cups-public/Sanity/cups-systemd-units-smoke',
+            'tmt_test_/Sanity/cups-systemd-units-smoke',
+        ],
+        ids=['with-phase-prefix', 'without-phase-prefix'],
+    )
+    def test_run_tmt_tests_several_discover_phases(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        skip_rule: str,
+    ):
+        """
+        A plan with two discover phases: tmt names the tests
+        /<phase>/<name> in discover and in the results, "tests --name"
+        matches the name without the prefix. The skip rule in either form
+        leaves the test out of the run and the result.
+        """
+        monkeypatch.setattr(
+            FakeDockerRunner,
+            'discovered_yaml',
+            '- name: /cups-public/Sanity/basic-commands\n'
+            '  discover-phase: cups-public\n'
+            '- name: /cups-public/Sanity/cups-systemd-units-smoke\n'
+            '  discover-phase: cups-public\n'
+            '- name: /cups-filters-public/Sanity/smoke\n'
+            '  discover-phase: cups-filters-public\n',
+        )
+        monkeypatch.setattr(FakeDockerRunner, 'tmt_run', (0, 'tmt output', ''))
+        results_yaml = (
+            '- name: /cups-public/Sanity/basic-commands\n'
+            '  result: pass\n'
+            '- name: /cups-filters-public/Sanity/smoke\n'
+            '  result: pass\n'
+        )
+        runner = make_fake_runner(
+            tmp_path,
+            monkeypatch,
+            {'/plans/tier1/public': results_yaml},
+        )
+        exit_code, stdout, stderr = runner.run_tmt_tests(
+            PUBLIC_TESTS,
+            skipped_tests=[skip_rule],
+        )
+        assert exit_code == 0, stderr
+        selected, = runner.filtered.values()
+        assert [item['name'] for item in selected if item.get('enabled', True)] == [
+            '/cups-public/Sanity/basic-commands', '/cups-filters-public/Sanity/smoke',
+        ]
+        assert runner.skipped_tmt_tests == [
+            'tmt_test_/cups-public/Sanity/cups-systemd-units-smoke',
+        ]
+        assert sorted(runner.artifacts['tmt']) == [
+            'tmt_test_/cups-filters-public/Sanity/smoke',
+            'tmt_test_/cups-public/Sanity/basic-commands',
+        ]
+        assert 'is skipped but has run' not in stdout
+
+    def test_skipped_test_that_has_run_fails_the_plan(self, tmp_path, monkeypatch):
+        runner = make_fake_runner(tmp_path, monkeypatch, {'/plans/tier1/public': RESULTS_YAML})
+        with pytest.raises(TmtTestsError):
+            runner.run_tmt_tests(PUBLIC_TESTS, skipped_tests=['tmt_test_/Sanity/basic'])
+        assert runner.tmt_report['plans'] == [{
+            'name': '/plans/tier1/public',
+            'error': 'A test excluded from this plan was reported by tmt',
+        }]
+
+    @pytest.mark.parametrize('step', ['provision', 'prepare', 'execute', 'report', 'finish'])
+    def test_incomplete_step_fails_even_with_a_completed_test(self, tmp_path, monkeypatch, step):
+        monkeypatch.setattr(FakeDockerRunner, 'incomplete_step', step)
+        runner = make_fake_runner(tmp_path, monkeypatch, {'/plans/tier1/public': RESULTS_YAML})
+        with pytest.raises(TmtTestsError):
+            runner.run_tmt_tests(PUBLIC_TESTS)
+        assert runner.tmt_report['plans'] == [
+            {'name': '/plans/tier1/public', 'error': f'{step} failed'},
+        ]
+
+    def test_discover_failed(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        """
+        The discover step of a plan has failed (a repository of a phase
+        can't be cloned): tmt exits with 2 and leaves an empty
+        results.yaml, the stage fails and says which plan and why.
+        """
+        monkeypatch.setattr(
+            FakeDockerRunner, 'discover_status',
+            {'/plans/tier1/public': 'todo'},
+        )
+        monkeypatch.setattr(
+            FakeDockerRunner, 'tmt_run',
+            (2, '', (
+                '/plans/tier1/public\n'
+                '    discover\n'
+                '        how: fmf\n'
+                "        fail: Command 'git clone https://git.example.org/"
+                "tests/cups-filters.git' returned 128.\n"
+                '    report\n'
+                '        summary: no results found\n'
+            )),
+        )
+        runner = make_fake_runner(
+            tmp_path, monkeypatch, {'/plans/tier1/public': '[]\n'},
+        )
+        with pytest.raises(TmtTestsError):
+            runner.run_tmt_tests(PUBLIC_TESTS)
+        stage = runner.artifacts['tmt_tests']
+        assert stage['exit_code'] == 1
+        assert '/plans/tier1/public: discover failed' in stage['stderr']
+        assert 'git.example.org/tests/cups-filters.git' in stage['stdout']
+        assert runner.tmt_report['tmt_exit_code'] == 2
+        assert runner.tmt_report['plans'] == [{
+            'name': '/plans/tier1/public',
+            'error': (
+                "discover failed: fail: Command 'git clone https://"
+                "git.example.org/tests/cups-filters.git' returned 128."
+            ),
+        }]
+        assert runner.tmt_report['counts'] == {}
+
+    def test_error_outcome_is_not_a_discover_failure(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        """
+        tmt exits with 2 for a test with the error outcome too: discover
+        has finished, so the stage succeeds and the test is a failure.
+        """
+        monkeypatch.setattr(
+            FakeDockerRunner, 'discover_status',
+            {'/plans/tier1/public': 'done'},
+        )
+        monkeypatch.setattr(FakeDockerRunner, 'tmt_run', (2, 'tmt output', ''))
+        runner = make_fake_runner(
+            tmp_path, monkeypatch, {'/plans/tier1/public': (
+                '- name: /Sanity/basic\n  result: pass\n'
+                '- name: /Sanity/broken\n  result: error\n'
+                '  note: [timeout]\n'
+            )},
+        )
+        exit_code, stdout, stderr = runner.run_tmt_tests(PUBLIC_TESTS)
+        assert exit_code == 0, stderr
+        assert 'discover has failed' not in stdout
+        assert runner.tmt_report['tmt_exit_code'] == 2
+        assert runner.tmt_report['counts'] == {'pass': 1, 'error': 1}
+        assert runner.artifacts['tmt']['tmt_test_/Sanity/broken'][
+            'exit_code'
+        ] == 1
+
+    def test_run_tmt_tests_el8(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        monkeypatch.setattr(FakeDockerRunner, 'tmt_run', (3, '/plans/tier1/public\n    warning: No tests found, finishing plan.\n', ''))
+        runner = make_fake_runner(
+            tmp_path,
+            monkeypatch,
+            {'/plans/tier1/public': '[]'},
+            tmt_help='Options:\n  --root PATH',
+        )
+        exit_code, _, _ = runner.run_tmt_tests(PUBLIC_TESTS)
+        assert exit_code == 0
+        cmd = get_tmt_command(runner)
+        assert '--feeling-safe' not in cmd
+        # Nothing skipped: no discover run and no test name regex
+        assert 'tests' not in cmd
+        assert not [c for c in runner.commands if 'discover' in c]
+
+    def test_run_tmt_tests_without_results(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        runner = make_fake_runner(
+            tmp_path,
+            monkeypatch,
+            {},
+            env_running=False,
+        )
+        with pytest.raises(TmtTestsError):
+            runner.run_tmt_tests(PUBLIC_TESTS)
+        stage = runner.artifacts['tmt_tests']
+        assert stage['exit_code'] == 1
+        assert '/plans/tier1/public: plan not run' in (
+            stage['stderr']
+        )
+        assert 'probably a test rebooted it' in stage['stdout']
+
+    def test_run_tmt_tests_cannot_fetch(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        monkeypatch.setattr(
+            base_runner,
+            'fetch_git_commit',
+            lambda *args: (None, f'Commit {COMMIT} is not in the repo'),
+        )
+        runner = make_runner(package_tests=PACKAGE_TESTS, work_dir=tmp_path)
+        with pytest.raises(TmtTestsError):
+            runner.run_tmt_tests(PUBLIC_TESTS)
+        assert runner.artifacts['tmt_tests']['stderr'] == (
+            f'Commit {COMMIT} is not in the repo'
+        )
+
+    def test_run_tmt_tests_without_plans(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        package_tests = dict(PACKAGE_TESTS, tmt={'plans': []})
+        runner = make_fake_runner(tmp_path, monkeypatch, {})
+        with pytest.raises(TmtTestsError):
+            runner.run_tmt_tests(package_tests)
+        assert 'No tmt plans were requested' in runner.artifacts['tmt_tests']['stderr']
+        assert runner.commands == []
+
+
+def test_log_file_base_name():
+    assert base_runner.get_log_file_base_name(
+        'tmt_test_/Sanity/bz123 x:y@/plans/a',
+    ) == 'tmt_test__Sanity_bz123_x_y_plans_a'
+    assert base_runner.get_log_file_base_name(
+        'third_party_test_smoke.sh',
+    ) == 'third_party_test_smoke.sh'
+
+
+@pytest.mark.parametrize('scenario', ['exact', 'wrong-provider', 'wrong-epoch', 'wrong-arch', 'dnf-error'])
+def test_tmt_build_rpm_identity(tmp_path, monkeypatch, scenario):
+    native = 'chrony-2:4.6-1.el9.x86_64'
+    multilib = 'chrony-2:4.6-1.el9.i686'
+    identity = 'a' * 64
+    expected = f'{native} {identity}\n{multilib} {identity}\n'
+    calls = []
+
+    def run(*args):
+        calls.append(args)
+        if args[0] == 'bash' and 'rpm -qp' in args[2]:
+            return 0, expected, ''
+        if args[0] == 'bash' and 'install' in args[2] and scenario == 'dnf-error':
+            return 1, '', 'unsatisfied dependency'
+        if args[:2] == ('rpm', '-qa'):
+            installed = expected
+            if scenario == 'wrong-provider':
+                installed = f'{native} {identity}\n{multilib} {"b" * 64}\n'
+            elif scenario == 'wrong-epoch':
+                installed = installed.replace('2:', '1:')
+            elif scenario == 'wrong-arch':
+                installed = installed.replace(multilib, native)
+            return 0, installed, ''
+        return 0, '', ''
+
+    runner = make_runner(work_dir=tmp_path)
+    runner._repositories = [
+        {'name': 'linked-build-br', 'url': 'https://example.org/linked'},
+        {'name': 'current-build-br', 'url': 'https://example.org/current'},
+    ]
+    monkeypatch.setattr(runner, 'exec_command', run)
+    code, _, error = runner._install_tmt_build_packages(
+        [native, multilib], 'current-build-br', module='chrony:4:7',
+    )
+    assert calls[0] == ('dnf', 'module', 'enable', '-y', 'chrony:4:7')
+    assert ('dnf', 'download', '--repo=current-build-br', '--arch=i686,x86_64',
+            '--destdir', '/var/share/test-artifacts', native, multilib) in calls
+    assert all('--skip-broken' not in arg for call in calls for arg in call)
+    assert code == (0 if scenario == 'exact' else 1)
+    if scenario not in ('exact', 'dnf-error'):
+        assert multilib in error
+    if scenario == 'dnf-error':
+        assert 'unsatisfied dependency' in error

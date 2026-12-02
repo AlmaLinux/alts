@@ -33,6 +33,7 @@ from alts.shared.exceptions import (
     StopEnvironmentError,
     TerraformInitializationError,
     ThirdPartyTestError,
+    TmtTestsError,
     UninstallPackageError,
     AbortedTestTask,
     VMImageNotFound,
@@ -44,6 +45,7 @@ from alts.worker.mappings import RUNNER_MAPPING
 from alts.worker.runners.base import TESTS_SECTIONS_NAMES
 from alts.worker.runners.docker import DockerRunner
 from alts.worker.runners.opennebula import OpennebulaRunner
+from alts.worker.tmt import TMT_SECTION_NAME, TMT_STAGE_NAME
 
 __all__ = ['run_tests']
 
@@ -115,6 +117,36 @@ def should_skip_test(
         if package_name.startswith(pkg_pattern) and test_name in tests:
             return True
     return False
+
+
+def post_task_result(callback_href: str, summary: dict, stats: dict):
+    full_url = urllib.parse.urljoin(CONFIG.bs_host, callback_href)
+    payload = {'api_version': API_VERSION, 'result': summary, 'stats': stats}
+    session = requests.Session()
+    retries = Retry(total=5, backoff_factor=3, status_forcelist=[502])
+    retry_adapter = requests.adapters.HTTPAdapter(max_retries=retries)
+    session.mount('http://', retry_adapter)
+    session.mount('https://', retry_adapter)
+    response = session.post(
+        full_url, json=payload,
+        headers={'Authorization': f'Bearer {CONFIG.bs_token}'},
+        timeout=DEFAULT_REQUEST_TIMEOUT,
+    )
+    response.raise_for_status()
+
+
+def tmt_task_failure(package_tests: dict, error: str) -> dict:
+    return {
+        'success': False,
+        'url': package_tests.get('url'),
+        'commit': package_tests.get('commit'),
+        'plans': [
+            {'name': plan, 'error': error}
+            for plan in dict.fromkeys(package_tests['tmt'].get('plans', []))
+        ],
+        'counts': {},
+        'error': error,
+    }
 
 
 class RetryableTask(AbortableTask):
@@ -198,19 +230,42 @@ def run_tests(self, task_params: dict, tests_to_skip: dict):
         'test_flavor': task_params.get('test_flavor', {}),
         'vm_alive': task_params.get('vm_alive')
     }
+    package_tests = task_params.get('package_tests') or {}
+    # A task with tmt tests is a component test task (D-3): it runs the
+    # tmt plans of tests/<pkg> in an init container instead of the
+    # stages of a single package
+    tmt_task = package_tests.get('tmt') is not None
+    if package_tests:
+        runner_kwargs['package_tests'] = package_tests
+
+    package_name = task_params['package_name']
+    skipped_tests = task_params.get('skipped_tests') or []
+    tmt_skipped = tmt_task and should_skip_test(
+        package_name, 'run_tmt_tests', tests_to_skip, skipped_tests,
+    )
+    if tmt_task and task_params['runner_type'] != 'docker':
+        if self.is_aborted():
+            summary['revoked'] = True
+        elif tmt_skipped:
+            summary['skipped_tests'].append(TMT_STAGE_NAME)
+        else:
+            summary[TMT_STAGE_NAME] = tmt_task_failure(
+                package_tests, 'tmt tasks require the Docker runner',
+            )
+        if task_params.get('callback_href'):
+            post_task_result(task_params['callback_href'], summary, {})
+        return summary
 
     runner_class = RUNNER_MAPPING[task_params['runner_type']]
     runner: Union[DockerRunner, OpennebulaRunner] = runner_class(
         *runner_args,
         **runner_kwargs,
     )
-    package_name = task_params['package_name']
     package_version = task_params.get('package_version')
     package_epoch = task_params.get('package_epoch')
     module_name = task_params.get('module_name')
     module_stream = task_params.get('module_stream')
     module_version = task_params.get('module_version')
-    skipped_tests = task_params.get('skipped_tests') or []
     try:
         # Wait a bit to not spawn all environments at once when
         # a lot of tasks are coming to the machine
@@ -229,6 +284,18 @@ def run_tests(self, task_params: dict, tests_to_skip: dict):
 
         runner.setup()
         runner.run_system_info_commands()
+        if tmt_task:
+            if tmt_skipped:
+                return
+            module = None
+            if module_name and module_stream and module_version:
+                module = f'{module_name}:{module_stream}:{module_version}'
+            runner.run_tmt_tests(
+                package_tests,
+                skipped_tests=skipped_tests,
+                module=module,
+            )
+            return
         run_or_skip(
             "install_package",
             runner.install_package,
@@ -272,6 +339,8 @@ def run_tests(self, task_params: dict, tests_to_skip: dict):
         logging.exception('Package integrity tests failed: %s', exc)
     except ThirdPartyTestError as exc:
         logging.exception('Third party tests failed: %s', exc)
+    except TmtTestsError as exc:
+        logging.exception('tmt tests stage failed: %s', exc)
     except UninstallPackageError as exc:
         logging.exception('Cannot uninstall package: %s', exc)
     except StopEnvironmentError as exc:
@@ -295,12 +364,22 @@ def run_tests(self, task_params: dict, tests_to_skip: dict):
         if aborted:
             summary['revoked'] = True
         else:
+            if tmt_skipped:
+                summary['skipped_tests'].append(TMT_STAGE_NAME)
             summary['skipped_tests'].extend(runner.skipped_third_party_tests)
+            summary['skipped_tests'].extend(runner.skipped_tmt_tests)
             for stage, stage_data in runner.artifacts.items():
                 # FIXME: Temporary solution, needs to be removed when this
                 #  test system will be the only running one
                 if stage not in TESTS_SECTIONS_NAMES:
                     stage_info = {'success': is_success(stage_data)}
+                    if stage == TMT_STAGE_NAME:
+                        # The stage succeeds when tmt has run all the
+                        # plans, its output is not TAP
+                        stage_info = {
+                            'success': stage_data.get('exit_code') == 0,
+                            **runner.tmt_report,
+                        }
                     if CONFIG.logs_uploader_config.skip_artifacts_upload:
                         stage_info.update(stage_data)
                     summary[stage] = stage_info
@@ -308,6 +387,19 @@ def run_tests(self, task_params: dict, tests_to_skip: dict):
                 if stage not in summary:
                     summary[stage] = {}
                 for inner_stage, inner_data in stage_data.items():
+                    if stage == TMT_SECTION_NAME:
+                        # A failed tmt test doesn't fail the task by
+                        # itself: ALBS decides by the rules of alts.yaml
+                        tmt_info = dict(inner_data['tmt'])
+                        stage_info = {
+                            'success': inner_data['exit_code'] == 0,
+                            'output': tmt_info.pop('summary'),
+                            **tmt_info,
+                        }
+                        if CONFIG.logs_uploader_config.skip_artifacts_upload:
+                            stage_info['stdout'] = inner_data['stdout']
+                        summary[stage][inner_stage] = stage_info
+                        continue
                     stage_info = {
                         'success': is_success(inner_data),
                         'output': inner_data['stdout'],
@@ -317,29 +409,14 @@ def run_tests(self, task_params: dict, tests_to_skip: dict):
                     summary[stage][inner_stage] = stage_info
             if runner.uploaded_logs:
                 summary['logs'] = runner.uploaded_logs
+        if (
+            tmt_task and not aborted and TMT_STAGE_NAME not in summary
+            and TMT_STAGE_NAME not in summary['skipped_tests']
+        ):
+            summary[TMT_STAGE_NAME] = tmt_task_failure(
+                package_tests, 'tmt stage did not start',
+            )
         if task_params.get('callback_href'):
-            full_url = urllib.parse.urljoin(
-                CONFIG.bs_host,
-                task_params['callback_href'],
-            )
-            payload = {
-                'api_version': API_VERSION,
-                'result': summary,
-                'stats': runner.stats,
-            }
-            session = requests.Session()
-            retries = Retry(total=5, backoff_factor=3, status_forcelist=[502])
-            retry_adapter = requests.adapters.HTTPAdapter(
-                max_retries=retries
-            )
-            session.mount("http://", retry_adapter)
-            session.mount("https://", retry_adapter)
-            response = session.post(
-                full_url,
-                json=payload,
-                headers={'Authorization': f'Bearer {CONFIG.bs_token}'},
-                timeout=DEFAULT_REQUEST_TIMEOUT,
-            )
-            response.raise_for_status()
+            post_task_result(task_params['callback_href'], summary, runner.stats)
 
         return summary
