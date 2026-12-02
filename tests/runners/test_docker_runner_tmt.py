@@ -1,4 +1,5 @@
 import ast
+import json
 import re
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -262,18 +263,24 @@ class TestInitContainer:
 
 
     @pytest.mark.parametrize('descriptor', ['', 'application/vnd.oci.image.index.v1+json'])
-    def test_docker_28_fallback(self, monkeypatch, tmp_path, descriptor):
+    @pytest.mark.parametrize('unsupported_error', [
+        'unknown flag: --platform',
+        '"--platform" requires API version 1.49, but the Docker daemon API version is 1.48',
+    ])
+    def test_docker_28_fallback(self, monkeypatch, tmp_path, descriptor, unsupported_error):
         image_id = 'sha256:' + 'a' * 64
         calls = []
 
         def run_docker(*args, timeout=None):
             calls.append(args)
             if '--platform' in args and args[:2] == ('image', 'inspect'):
-                return 125, '', 'unknown flag: --platform'
+                return 125, '', unsupported_error
             if args[0] == 'pull':
                 return 0, '', ''
-            actual = 'linux/amd64' if descriptor else 'linux/386'
-            return 0, f'{image_id} {actual} {descriptor}', ''
+            info = {'Id': image_id, 'Os': 'linux', 'Architecture': 'amd64' if descriptor else '386'}
+            if descriptor:
+                info['Descriptor'] = {'mediaType': descriptor}
+            return 0, json.dumps(info), ''
 
         monkeypatch.setattr(DockerRunner, 'run_docker', staticmethod(run_docker))
         monkeypatch.setattr(docker_runner, 'IMAGE_RESOLUTION_LOCK', str(tmp_path / 'lock'))
@@ -284,13 +291,61 @@ class TestInitContainer:
         def run_docker(*args, timeout=None):
             if args[0] == 'pull':
                 return 0, '', ''
-            return 0, f'sha256:{"a" * 64} linux/amd64', ''
+            return 0, json.dumps({
+                'Id': 'sha256:' + 'a' * 64, 'Os': 'linux', 'Architecture': 'amd64',
+            }), ''
 
         monkeypatch.setattr(DockerRunner, 'run_docker', staticmethod(run_docker))
         monkeypatch.setattr(docker_runner, 'IMAGE_RESOLUTION_LOCK', str(tmp_path / 'lock'))
         image_id, error = make_runner(dist_arch='i686')._resolve_image_id('linux/386')
         assert image_id is None
         assert 'Cannot resolve' in error
+
+    @pytest.mark.parametrize(
+        'platform, metadata, error',
+        [
+            ('linux/s390x', {'Architecture': 's390x'}, ''),
+            ('linux/amd64/v2', {'Architecture': 'amd64', 'Variant': 'v2'}, ''),
+            (
+                'linux/amd64/v2',
+                {'Architecture': 'amd64', 'Descriptor': {
+                    'platform': {'os': 'linux', 'architecture': 'amd64', 'variant': 'v2'},
+                }},
+                '',
+            ),
+            ('linux/amd64/v2', {'Architecture': 'amd64'},
+             'image platform is linux/amd64, expected linux/amd64/v2'),
+            ('linux/s390x', {'Architecture': 'amd64'},
+             'image platform is linux/amd64, expected linux/s390x'),
+            (
+                'linux/amd64/v2',
+                {'Architecture': 'amd64', 'Variant': 'v2',
+                 'Descriptor': {'platform': {'variant': 'v3'}}},
+                'conflicting platform metadata',
+            ),
+        ],
+    )
+    def test_inspect_platform_metadata(self, monkeypatch, tmp_path, platform, metadata, error):
+        image_id = 'sha256:' + 'a' * 64
+        calls = []
+
+        def docker(*args, timeout=None):
+            calls.append(args)
+            if args[0] == 'pull':
+                return 0, '', ''
+            assert args[2:6] == ('--platform', platform, '--format', '{{json .}}')
+            return 0, json.dumps({'Id': image_id, 'Os': 'linux', **metadata}), ''
+
+        monkeypatch.setattr(DockerRunner, 'run_docker', staticmethod(docker))
+        monkeypatch.setattr(docker_runner, 'IMAGE_RESOLUTION_LOCK', str(tmp_path / 'lock'))
+        resolved, diagnostic = make_runner()._resolve_image_id(platform)
+        if error:
+            assert resolved is None
+            assert error in diagnostic
+            assert [call[0] for call in calls] == ['image', 'pull', 'image']
+        else:
+            assert (resolved, diagnostic) == (image_id, '')
+            assert len(calls) == 1
 
     def test_classic_store_retag_between_resolution_and_apply(self, monkeypatch, tmp_path):
         images = {'linux/amd64': 'sha256:' + 'a' * 64, 'linux/386': 'sha256:' + 'b' * 64}
@@ -304,7 +359,12 @@ class TestInitContainer:
             if args[0] == 'pull':
                 tag = platform
                 return 0, '', ''
-            return (0, f'{images[tag]} {tag}', '') if tag == platform else (1, '', '')
+            if tag != platform:
+                return 1, '', 'local tag is for a different platform'
+            os_name, arch = tag.split('/')
+            return 0, json.dumps({
+                'Id': images[tag], 'Os': os_name, 'Architecture': arch,
+            }), ''
 
         def apply(runner):
             if runner.dist_arch == 'i686':
