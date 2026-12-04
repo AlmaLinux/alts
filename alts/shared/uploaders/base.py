@@ -8,7 +8,9 @@ __all__ = ['BaseUploader', 'BaseLogsUploader', 'UploadError']
 
 
 class UploadError(Exception):
-    pass
+    def __init__(self, message: str, *, uploaded_logs=None):
+        super().__init__(message)
+        self.uploaded_logs = uploaded_logs or []
 
 
 class BaseUploader(object):
