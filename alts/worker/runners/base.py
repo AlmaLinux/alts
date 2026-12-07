@@ -572,12 +572,15 @@ class BaseRunner(object):
         task_handler : logging.Handler
             Task log handler.
         """
+        self._logger.removeHandler(task_handler)
+        task_handler.acquire()
         try:
-            task_handler.flush()
+            # StreamHandler does not close its stream. Finish the gzip file
+            # before its size and checksum are read by the uploader.
+            task_handler.stream.close()
+        finally:
+            task_handler.release()
             task_handler.close()
-            self._logger.handlers.remove(task_handler)
-        except ValueError:
-            pass
 
     # TODO: Think of better implementation
     def _create_work_dir(self):
@@ -2102,6 +2105,7 @@ class BaseRunner(object):
             )
             self._uploaded_logs = artifacts
         except UploadError as e:
+            self._uploaded_logs = e.uploaded_logs
             raise PublishArtifactsError from e
 
     def _stop_env(self):
@@ -2175,17 +2179,20 @@ class BaseRunner(object):
                     'Exception while publishing artifacts: %s',
                     str(e),
                 )
-            finally:
-                if not self._uploaded_logs:
-                    self._uploaded_logs = []
-                if self._task_log_handler:
+            if self._uploaded_logs is None:
+                self._uploaded_logs = []
+            if self._task_log_handler:
+                try:
                     self.__close_task_logger(self._task_log_handler)
                     if not CONFIG.logs_uploader_config.skip_artifacts_upload:
-                        self._uploaded_logs.append(
-                            self._uploader.upload_single_file(
-                                self._task_log_file
-                            )
+                        worker_log = self._uploader.upload_single_file(
+                            self._task_log_file,
                         )
+                        self._uploaded_logs.append(worker_log)
+                except Exception:
+                    self._logger.exception(
+                        'Cannot publish worker log %s', self._task_log_file,
+                    )
 
         self.erase_work_dir()
 

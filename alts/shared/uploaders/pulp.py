@@ -1,20 +1,19 @@
 import logging
 import os
-import csv
-import tempfile
+import json
 import time
-import shutil
 from concurrent.futures import as_completed, ThreadPoolExecutor
 from pathlib import Path
 from typing import List
 
-from fsplit.filesplit import Filesplit
-from pulpcore.client.pulpcore.configuration import Configuration
-from pulpcore.client.pulpcore.api_client import ApiClient
 from pulpcore.client.pulpcore.api.tasks_api import TasksApi
 from pulpcore.client.pulpcore.api.uploads_api import UploadsApi
 from pulpcore.client.pulpcore.api.artifacts_api import ArtifactsApi
+from pulpcore.client.pulpcore.exceptions import ApiException
 
+from urllib3.exceptions import HTTPError
+
+from alts.shared.uploaders.pulp_session import PulpSession
 from alts.shared.constants import (
     DEFAULT_FILE_CHUNK_SIZE,
     DEFAULT_UPLOADER_CONCURRENCY,
@@ -34,7 +33,8 @@ class TaskFailedError(Exception):
     pass
 
 
-DEFAULT_TIMEOUT = 120  # 2 minutes per request
+DEFAULT_TIMEOUT = 60
+FILE_RETRIES = 3
 
 
 class PulpBaseUploader(BaseUploader):
@@ -60,89 +60,44 @@ class PulpBaseUploader(BaseUploader):
         chunk_size : int
             Size of chunk to split files during the upload.
         """
-        api_client = self._prepare_api_client(host, username, password)
+        self._session = PulpSession(host, username, password, requests_timeout)
+        api_client = self._session.client
         self._uploads_client = UploadsApi(api_client=api_client)
         self._tasks_client = TasksApi(api_client=api_client)
         self._artifacts_client = ArtifactsApi(api_client=api_client)
-        self._file_splitter = Filesplit()
+        if chunk_size < 1:
+            raise ValueError('chunk_size must be positive')
         self._chunk_size = chunk_size
-        self._requests_timeout = requests_timeout
         self._concurrency = concurrency
         self._logger = logging.getLogger(__file__)
 
-    @staticmethod
-    def _prepare_api_client(host: str, username: str, password: str) \
-            -> ApiClient:
-        """
+    def _wait_for_task_completion(self, task_href: str):
+        delay = 0.3
+        while True:
+            result = self._session.call(self._tasks_client.read, task_href)
+            if result.state == 'completed':
+                return result
+            if result.state in ('failed', 'canceled', 'skipped'):
+                raise TaskFailedError(f'Pulp task {task_href} ended in {result.state}')
+            time.sleep(delay)
+            delay = min(delay * 2, 5)
 
-        Parameters
-        ----------
-        host : str
-        username : str
-        password : str
-
-        Returns
-        -------
-        ApiClient
-
-        """
-        api_configuration = Configuration(
-            host=host, username=username, password=password)
-        return ApiClient(configuration=api_configuration)
-
-    def _wait_for_task_completion(self, task_href: str) -> dict:
-        """
-
-        Parameters
-        ----------
-        task_href : str
-
-        Returns
-        -------
-        dict
-            Task final state
-
-        """
-        result = self._tasks_client.read(task_href)
-        while result.state not in ('failed', 'completed'):
-            time.sleep(20)
-            result = self._tasks_client.read(
-                task_href, _request_timeout=self._requests_timeout)
-        if result.state == 'failed':
-            raise TaskFailedError(f'task {task_href} has failed, '
-                                  f'details: {result}')
-        return result
-
-    def _create_upload(self, file_path: str) -> (str, int):
-        """
-
-        Parameters
-        ----------
-        file_path : str
-            Path to the file.
-
-        Returns
-        -------
-        tuple
-            Upload reference and file size.
-
-        """
-        file_size = Path(file_path).stat().st_size
-        response = self._uploads_client.create(
+    def _create_upload(self, file_size: int) -> str:
+        response = self._session.call(
+            self._uploads_client.create,
             {'size': file_size},
-            _request_timeout=self._requests_timeout,
         )
-        return response.pulp_href, file_size
+        return response.pulp_href
 
-    def _commit_upload(self, file_path: str, reference: str) -> str:
+    def _commit_upload(self, file_sha256: str, reference: str) -> str:
         """
         Commits upload and waits until upload will be transformed to artifact.
         Returns artifact reference upon completion.
 
         Parameters
         ----------
-        file_path : str
-            Path to the file.
+        file_sha256 : str
+            SHA256 of the file.
         reference : str
             Upload reference in Pulp.
 
@@ -152,55 +107,81 @@ class PulpBaseUploader(BaseUploader):
             Reference to the created resource.
 
         """
-        file_sha256 = hash_file(file_path, hash_type='sha256')
-        response = self._uploads_client.commit(
+        response = self._session.call(
+            self._uploads_client.commit,
             reference, {'sha256': file_sha256},
-            _request_timeout=self._requests_timeout)
-        task_result = self._wait_for_task_completion(response.task)
+        )
+        try:
+            task_result = self._wait_for_task_completion(response.task)
+        except TaskFailedError:
+            # A concurrent upload or an earlier attempt may have won the race.
+            href = self.check_if_artifact_exists(file_sha256)
+            if href:
+                return href
+            raise
         return task_result.created_resources[0]
 
-    def _put_large_file(self, file_path: str, reference: str):
-        temp_dir = tempfile.mkdtemp(prefix='pulp_uploader_')
-        try:
-            lower_bytes_limit = 0
-            total_size = os.path.getsize(file_path)
-            self._file_splitter.split(
-                file_path, self._chunk_size, output_dir=temp_dir)
-            manifest_path = os.path.join(temp_dir, 'fs_manifest.csv')
-            with open(manifest_path, 'r') as f:
-                for meta in csv.DictReader(f):
-                    split_file_path = os.path.join(temp_dir, meta['filename'])
-                    upper_bytes_limit = (
-                            lower_bytes_limit + int(meta['filesize']) - 1)
-                    self._uploads_client.update(
-                        f'bytes {lower_bytes_limit}-{upper_bytes_limit}/'
-                        f'{total_size}',
-                        reference, split_file_path,
-                        _request_timeout=self._requests_timeout)
-                    lower_bytes_limit += int(meta['filesize'])
-        finally:
-            if temp_dir and os.path.exists(temp_dir):
-                shutil.rmtree(temp_dir)
+    def _put_chunks(self, file_path, file_size, reference):
+        with open(file_path, 'rb') as stream:
+            offset = 0
+            while chunk := stream.read(self._chunk_size):
+                end = offset + len(chunk)
+                self._session.call(
+                    self._uploads_client.update,
+                    f'bytes {offset}-{end - 1}/{file_size}', reference, chunk,
+                )
+                offset = end
 
-    def _send_file(self, file_path: str):
-        reference, file_size = self._create_upload(file_path)
-        if file_size > self._chunk_size:
-            self._logger.debug('File size exceeded %d, sending file in parts',
-                               self._chunk_size)
-            self._put_large_file(file_path, reference)
-        else:
-            self._uploads_client.update(
-                f'bytes 0-{file_size - 1}/{file_size}',
-                reference,
-                file_path,
-                _request_timeout=self._requests_timeout
-            )
-        artifact_href = self._commit_upload(file_path, reference)
-        return artifact_href
+    def _send_file(self, file_path: str, file_sha256: str) -> str:
+        file_size = Path(file_path).stat().st_size
+        if file_size <= self._chunk_size:
+            try:
+                artifact = self._session.call(
+                    self._artifacts_client.create,
+                    file=file_path, size=file_size, sha256=file_sha256,
+                )
+            except ApiException as exc:
+                if exc.status in (400, 403):
+                    try:
+                        error = json.loads(exc.body or '')
+                    except (TypeError, ValueError):
+                        error = None
+                    duplicate = {'non_field_errors': [
+                        f"Artifact with sha256 checksum of '{file_sha256}' already exists."
+                    ]}
+                    if exc.status == 400 and error == duplicate:
+                        # Pulp reruns validation when a concurrent insert wins.
+                        reference = self.check_if_artifact_exists(file_sha256)
+                        if reference:
+                            return reference
+                    if exc.status != 403 or error != {
+                        'detail': 'You do not have permission to perform this action.',
+                    }:
+                        raise
+                elif exc.status != 413:
+                    raise
+                self._logger.debug(
+                    'Direct artifact upload refused (HTTP %s)', exc.status,
+                )
+            else:
+                if not artifact.pulp_href:
+                    raise UploadError('Direct artifact upload returned no href')
+                return artifact.pulp_href
+
+        reference = self._create_upload(file_size)
+        try:
+            self._put_chunks(file_path, file_size, reference)
+        except Exception:
+            # Only discard an upload that has not been submitted for commit.
+            try:
+                self._session.call(self._uploads_client.delete, reference)
+            except Exception:
+                self._logger.warning('Could not discard Pulp upload %s', reference)
+            raise
+        return self._commit_upload(file_sha256, reference)
 
     def check_if_artifact_exists(self, sha256: str) -> str:
-        response = self._artifacts_client.list(
-            sha256=sha256, _request_timeout=self._requests_timeout)
+        response = self._session.call(self._artifacts_client.list, sha256=sha256)
         if response.results:
             return response.results[0].pulp_href
 
@@ -226,6 +207,7 @@ class PulpBaseUploader(BaseUploader):
         """
         success_uploads = []
         errored_uploads = []
+        self._session.reset_connections()
         self._logger.info('Starting files upload')
         with ThreadPoolExecutor(max_workers=self._concurrency) as executor:
             futures = {
@@ -245,10 +227,11 @@ class PulpBaseUploader(BaseUploader):
                         'Cannot upload %s', artifact, exc_info=e)
                     errored_uploads.append(artifact)
 
-        # TODO: Decide what to do with successfully uploaded artifacts
-        #  in case of errors during upload.
         if errored_uploads:
-            raise UploadError(f'Unable to upload files: {errored_uploads}')
+            raise UploadError(
+                f'Unable to upload files: {errored_uploads}',
+                uploaded_logs=success_uploads,
+            )
         return success_uploads
 
     def upload_single_file(self, filename: str,
@@ -270,16 +253,29 @@ class PulpBaseUploader(BaseUploader):
         """
         base_filename = Path(filename).name
         file_sha256 = hash_file(filename, hash_type='sha256')
-        reference = self.check_if_artifact_exists(file_sha256)
-        if reference:
-            raise UploadError(
-                f"File {base_filename} with reference: "
-                f"{reference} Already exists",
-            )
+        for attempt in range(FILE_RETRIES + 1):
+            try:
+                reference = self.check_if_artifact_exists(file_sha256)
+                if not reference:
+                    reference = self._send_file(filename, file_sha256)
+                break
+            except (ApiException, HTTPError, ConnectionError, TimeoutError) as exc:
+                if isinstance(exc, ApiException) and not (
+                    exc.status in (0, 408) or 500 <= (exc.status or 0) < 600
+                ):
+                    raise
+                if attempt == FILE_RETRIES:
+                    raise
+                delay = 10 * (attempt + 1)
+                self._logger.warning(
+                    'Restarting Pulp upload of %s in %s s (attempt %s failed)',
+                    base_filename, delay, attempt + 1,
+                )
+                time.sleep(delay)
 
         return dict(
             name=base_filename,
-            href=self._send_file(filename),
+            href=reference,
             type=type_
         )
 

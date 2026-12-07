@@ -10,6 +10,8 @@ the result; only docker, terraform, ansible-playbook and git are fake
 (tests/e2e/fake_tools.py), so no container is started.
 """
 
+import gzip
+import hashlib
 import json
 import os
 import shutil
@@ -17,6 +19,7 @@ import stat
 import sys
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Dict, List, Optional
 
 import pytest
@@ -26,6 +29,8 @@ from plumbum import local
 from alts.scheduler import CONFIG as SCHEDULER_CONFIG
 from alts.scheduler import scheduling
 from alts.shared.models import TaskRequestPayload
+from alts.shared.uploaders.pulp import ArtifactsApi, PulpLogsUploader
+from alts.shared.uploaders.pulp_session import PulpSession
 from alts.worker import CONFIG
 from alts.worker import tasks
 from alts.worker.runners import base as base_runner
@@ -347,6 +352,73 @@ def test_grep_component_task(flow: Flow):
             json.dumps(normalize(result), indent=2, sort_keys=True) + '\n'
         )
     assert normalize(result) == json.loads(expected_file.read_text())
+
+
+def test_direct_pulp_upload_preserves_tmt_and_worker_logs(flow: Flow):
+    uploaded = {}
+
+    def create(self, file, *, size, sha256, _headers, _request_timeout):
+        compressed = Path(file).read_bytes()
+        assert len(compressed) == size
+        assert hashlib.sha256(compressed).hexdigest() == sha256
+        href = f'/pulp/api/v3/artifacts/{sha256}/'
+        uploaded[Path(file).name] = (href, gzip.decompress(compressed).decode())
+        return SimpleNamespace(pulp_href=href)
+
+    flow.monkeypatch.setattr(base_runner, 'PulpLogsUploader', PulpLogsUploader)
+    flow.monkeypatch.setattr(PulpSession, '_login', lambda self: {'Cookie': 'test'})
+    flow.monkeypatch.setattr(ArtifactsApi, 'create', create)
+    flow.monkeypatch.setattr(
+        ArtifactsApi, 'list', lambda *args, **kwargs: SimpleNamespace(results=[]),
+    )
+    payload = load_payload('grep-al9')
+    result = flow.run(FIXTURES / 'grep-al9', payload)
+
+    assert {item['name']: item['href'] for item in result['logs']} == {
+        name: href for name, (href, _) in uploaded.items()
+    }
+    assert len(result['logs']) == len(uploaded)
+    assert {item['type'] for item in result['logs']} == {'test_log'}
+    tmt_log = f'tmt_test__Sanity_smoke-test_{flow.task_id}.log'
+    worker_log = f'alts-{flow.task_id}-x86_64.log'
+    assert 'Result: pass' in uploaded[tmt_log][1]
+    assert 'Running tmt tests' in uploaded[worker_log][1]
+
+
+@pytest.mark.parametrize('rejected_prefixes', [
+    pytest.param(('tmt_test__Sanity_smoke-test_',), id='one-test-log'),
+    pytest.param(('alts-',), id='worker-log'),
+    pytest.param(('tmt_test__Sanity_smoke-test_', 'alts-'), id='test-and-worker'),
+    pytest.param(('',), id='all-logs'),
+])
+def test_callback_includes_every_published_log(flow: Flow, rejected_prefixes):
+    uploaded = {}
+    rejected = set()
+
+    def upload_single_file(self, filename, type_='test_log'):
+        name = Path(filename).name
+        if name.startswith(rejected_prefixes):
+            rejected.add(name)
+            raise OSError(f'Upload failed for {name}')
+        uploaded[name] = f'/pulp/{name}'
+        return {'name': name, 'href': uploaded[name], 'type': type_}
+
+    flow.monkeypatch.setattr(base_runner, 'PulpLogsUploader', PulpLogsUploader)
+    flow.monkeypatch.setattr(
+        PulpLogsUploader, 'upload_single_file', upload_single_file,
+    )
+    result = flow.run(FIXTURES / 'grep-al9', load_payload('grep-al9'))
+
+    assert result['tmt_tests']['counts'] == {'pass': 25, 'fail': 2}
+    assert result['tmt']['tmt_test_/Sanity/smoke-test']['success']
+    logs = result.get('logs', [])
+    assert {item['name']: item['href'] for item in logs} == uploaded
+    assert len(logs) == len(uploaded)
+    attempted = uploaded.keys() | rejected
+    assert f'alts-{flow.task_id}-x86_64.log' in attempted
+    assert f'tmt_test__Sanity_smoke-test_{flow.task_id}.log' in attempted
+    assert len(attempted) >= 28  # 27 tmt tests plus the worker log
+    assert not any((flow.tmp_path / 'work').rglob('*.log'))
 
 
 @pytest.mark.parametrize(

@@ -61,6 +61,8 @@ For testing purposes, you can add the `--reload` argument to the scheduler launc
 
 Both Celery worker and scheduler REST API services need YAML-based configs to function. Config examples are provided in the `configs` folder.
 
+Workers that publish logs to Pulp require a server with `POST /pulp/api/v3/login/`. Set `pulp_host`, `pulp_user` and `pulp_password` under `logs_uploader_config`. The worker uses these credentials to open a session when it starts uploading logs.
+
 During the task execution some tests may be skipped if it specified in a particular `.json` file which can be found here: https://git.almalinux.org/almalinux/alts-exclusions/src/branch/main/skipped_tests.json
 
 Example of a file content:
