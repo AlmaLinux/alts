@@ -85,6 +85,14 @@ BUILD_CHECK_RATE_LIMIT_RETRIES = 3
 CALLBACK_RATE_LIMIT_RETRIES = 20
 
 
+def _bs_session(retry: Retry) -> requests.Session:
+    session = requests.Session()
+    adapter = requests.adapters.HTTPAdapter(max_retries=retry)
+    session.mount('http://', adapter)
+    session.mount('https://', adapter)
+    return session
+
+
 def _rate_limit_wait(response: requests.Response) -> float:
     """
     Returns the seconds to wait after a 429: the response's Retry-After,
@@ -152,19 +160,21 @@ def build_exists(callback_href: str) -> bool:
         CONFIG.bs_host,
         CONFIG.bs_build_endpoint.format(build_id=match.group('build_id')),
     )
-    with requests.Session() as session:
-        try:
-            response = _send_bs_request(
-                session,
-                'GET',
-                url,
-                BUILD_CHECK_RATE_LIMIT_RETRIES,
-                headers={'Authorization': f'Bearer {CONFIG.bs_token}'},
-                timeout=BUILD_CHECK_TIMEOUT,
-            )
-        except requests.RequestException as exc:
-            logging.warning('Cannot check build %s exists: %s', url, exc)
-            return True
+    session = requests.Session()
+    try:
+        response = _send_bs_request(
+            session,
+            'GET',
+            url,
+            BUILD_CHECK_RATE_LIMIT_RETRIES,
+            headers={'Authorization': f'Bearer {CONFIG.bs_token}'},
+            timeout=BUILD_CHECK_TIMEOUT,
+        )
+    except requests.RequestException as exc:
+        logging.warning('Cannot check build %s exists: %s', url, exc)
+        return True
+    finally:
+        session.close()
     if response.status_code == RATE_LIMITED:
         logging.warning(
             'Cannot check build %s exists, still rate limited after '
@@ -510,20 +520,15 @@ def run_tests(self, task_params: dict):
             # _send_bs_request (urllib3 must not act on its Retry-After).
             # Once retries run out the last answer is checked below, so
             # a 502 or 429 that never cleared retries the whole task.
-            retries = Retry(
+            session = _bs_session(Retry(
                 total=CALLBACK_RETRIES,
                 backoff_factor=5,
                 status_forcelist=[502],
                 allowed_methods=['POST'],
                 raise_on_status=False,
                 respect_retry_after_header=False,
-            )
-            retry_adapter = requests.adapters.HTTPAdapter(
-                max_retries=retries,
-            )
-            with requests.Session() as session:
-                session.mount('http://', retry_adapter)
-                session.mount('https://', retry_adapter)
+            ))
+            try:
                 response = _send_bs_request(
                     session,
                     'POST',
@@ -533,6 +538,8 @@ def run_tests(self, task_params: dict):
                     headers={'Authorization': f'Bearer {CONFIG.bs_token}'},
                     timeout=DEFAULT_REQUEST_TIMEOUT,
                 )
+            finally:
+                session.close()
             try:
                 response.raise_for_status()
             except HTTPError as exc:

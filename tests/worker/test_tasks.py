@@ -40,14 +40,6 @@ def _task_params() -> dict:
     }
 
 
-def _mock_session(status_code: int) -> MagicMock:
-    """A session for `requests.Session()` to return; `with` yields itself."""
-    session = MagicMock()
-    session.__enter__.return_value = session
-    session.request.return_value = _response(status_code)
-    return session
-
-
 def _closed_port_url() -> str:
     with socket.socket() as sock:
         sock.bind(('127.0.0.1', 0))
@@ -189,7 +181,7 @@ def test_build_exists_without_build_id(callback_href):
 
 def test_run_tests_skips_missing_build(runner_class):
     with patch.object(tasks, 'build_exists', return_value=False), \
-            patch.object(tasks.requests, 'Session') as session:
+            patch.object(tasks, '_bs_session') as session:
         assert tasks.run_tests(_task_params()) is None
     runner_class.assert_not_called()
     session.assert_not_called()
@@ -197,13 +189,13 @@ def test_run_tests_skips_missing_build(runner_class):
 
 @pytest.mark.parametrize('status_code', [400, 404, 422])
 def test_run_tests_callback_4xx_is_not_retried(runner_class, status_code):
-    session = _mock_session(status_code)
     with patch.object(tasks, 'build_exists', return_value=True), \
-            patch.object(tasks.requests, 'Session', return_value=session):
+            patch.object(tasks, '_bs_session') as session:
+        session.return_value.request.return_value = _response(status_code)
         summary = tasks.run_tests(_task_params())
     runner_class.return_value.setup.assert_called_once()
-    session.request.assert_called_once()
-    session.__exit__.assert_called_once()
+    session.return_value.request.assert_called_once()
+    session.return_value.close.assert_called_once()
     assert summary is not None
 
 
@@ -243,10 +235,10 @@ def test_run_tests_callback_retries_task_when_status_persists(
 
 @pytest.mark.parametrize('status_code', [500, 503])
 def test_run_tests_callback_5xx_is_retried(runner_class, status_code):
-    session = _mock_session(status_code)
     with patch.object(tasks, 'build_exists', return_value=True), \
-            patch.object(tasks.requests, 'Session', return_value=session), \
+            patch.object(tasks, '_bs_session') as session, \
             patch.object(tasks.run_tests, 'retry', wraps=tasks.run_tests.retry) as retry:
+        session.return_value.request.return_value = _response(status_code)
         with pytest.raises(requests.HTTPError):
             tasks.run_tests(_task_params())
     retry.assert_called_once()
