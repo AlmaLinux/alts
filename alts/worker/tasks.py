@@ -66,6 +66,20 @@ AUTO_RETRY_EXCEPTIONS = (
 # callback_href looks like /api/v1/tests/<build_id>/<package_id>/.../result/
 CALLBACK_BUILD_ID_RE = re.compile(r'/tests/(?P<build_id>[0-9a-f]{24})/')
 BUILD_CHECK_TIMEOUT = 30
+# The build system's nginx answers 429 with a Retry-After header when its API
+# limits are full (e.g. the cap on concurrent single-build GETs). urllib3
+# waits for Retry-After before trying again.
+BUILD_CHECK_RETRIES = 3
+CALLBACK_RETRIES = 5
+RATE_LIMITED = 429
+
+
+def _bs_session(retry: Retry) -> requests.Session:
+    session = requests.Session()
+    adapter = requests.adapters.HTTPAdapter(max_retries=retry)
+    session.mount('http://', adapter)
+    session.mount('https://', adapter)
+    return session
 
 
 def build_exists(callback_href: str) -> bool:
@@ -73,7 +87,8 @@ def build_exists(callback_href: str) -> bool:
     Checks the build of a test task still exists in the build system.
 
     Only a 404 answer counts as a missing build: on any other answer or
-    a request error the tests run as usual.
+    a request error the tests run as usual. A 429 is retried after the
+    Retry-After the build system sends, up to BUILD_CHECK_RETRIES times.
 
     Parameters
     ----------
@@ -91,8 +106,15 @@ def build_exists(callback_href: str) -> bool:
         CONFIG.bs_host,
         CONFIG.bs_build_endpoint.format(build_id=match.group('build_id')),
     )
+    session = _bs_session(Retry(
+        total=BUILD_CHECK_RETRIES,
+        status_forcelist=[RATE_LIMITED],
+        allowed_methods=['GET'],
+        backoff_factor=1,
+        raise_on_status=False,
+    ))
     try:
-        response = requests.get(
+        response = session.get(
             url,
             headers={'Authorization': f'Bearer {CONFIG.bs_token}'},
             timeout=BUILD_CHECK_TIMEOUT,
@@ -100,6 +122,14 @@ def build_exists(callback_href: str) -> bool:
     except requests.RequestException as exc:
         logging.warning('Cannot check build %s exists: %s', url, exc)
         return True
+    finally:
+        session.close()
+    if response.status_code == RATE_LIMITED:
+        logging.warning(
+            'Cannot check build %s exists, still rate limited after '
+            '%d retries; running the tests',
+            url, BUILD_CHECK_RETRIES,
+        )
     return response.status_code != 404
 
 
@@ -435,18 +465,16 @@ def run_tests(self, task_params: dict):
                 'result': summary,
                 'stats': runner.stats,
             }
-            session = requests.Session()
-            retries = Retry(
-                total=5,
+            # A 429 waits for the Retry-After the build system sends.
+            # Once retries run out the last answer is checked below, so
+            # a 502 or 429 that never cleared retries the whole task.
+            session = _bs_session(Retry(
+                total=CALLBACK_RETRIES,
                 backoff_factor=5,
-                status_forcelist=[502],
+                status_forcelist=[RATE_LIMITED, 502],
                 allowed_methods=['POST'],
-            )
-            retry_adapter = requests.adapters.HTTPAdapter(
-                max_retries=retries
-            )
-            session.mount("http://", retry_adapter)
-            session.mount("https://", retry_adapter)
+                raise_on_status=False,
+            ))
             response = session.post(
                 full_url,
                 json=payload,
@@ -457,8 +485,13 @@ def run_tests(self, task_params: dict):
                 response.raise_for_status()
             except HTTPError as exc:
                 # Client errors (e.g. 404 for a removed build task) won't
-                # be fixed by re-running the whole test task
-                if 400 <= response.status_code < 500:
+                # be fixed by re-running the whole test task. A 429 will:
+                # it means the build system is busy, not that the result
+                # is wrong.
+                if (
+                    400 <= response.status_code < 500
+                    and response.status_code != RATE_LIMITED
+                ):
                     logging.error(
                         'Callback %s for task %s failed with client error, '
                         'skipping retry: %s',
