@@ -324,6 +324,7 @@ class TestInitContainer:
         monkeypatch.setattr(docker_runner, 'IMAGE_RESOLUTION_LOCK', str(tmp_path / 'lock'))
         assert make_runner(dist_arch='i686')._resolve_image_id('linux/386') == (image_id, '')
         assert ('pull', '--platform', 'linux/386', 'almalinux/9-init:9') in calls
+        assert ('image', 'ls') not in [call[:2] for call in calls]
 
     def test_docker_28_rejects_wrong_classic_platform(self, monkeypatch, tmp_path):
         def run_docker(*args, timeout=None):
@@ -371,6 +372,8 @@ class TestInitContainer:
             calls.append(args)
             if args[0] == 'pull':
                 return 0, '', ''
+            if args[:2] == ('image', 'ls'):
+                return 0, image_id + '\n', ''
             assert args[2:6] == ('--platform', platform, '--format', '{{json .}}')
             return 0, json.dumps({'Id': image_id, 'Os': 'linux', **metadata}), ''
 
@@ -383,7 +386,83 @@ class TestInitContainer:
             assert [call[0] for call in calls] == ['image', 'pull', 'image']
         else:
             assert (resolved, diagnostic) == (image_id, '')
-            assert len(calls) == 1
+            assert [call[:2] for call in calls] == [('image', 'inspect'), ('image', 'ls')]
+
+    @pytest.mark.parametrize('pulled', [True, False], ids=['local', 'pull'])
+    @pytest.mark.parametrize('store', ['classic', 'containerd'])
+    def test_resolve_listed_image_id(self, monkeypatch, tmp_path, caplog, store, pulled):
+        index_id = 'sha256:' + 'c' * 64
+        platform_id = 'sha256:' + 'd' * 64  # config ID or manifest digest
+        other_id = 'sha256:' + 'e' * 64
+        present = pulled
+        calls = []
+
+        def docker(*args, timeout=None):
+            nonlocal present
+            calls.append(args)
+            if args[0] == 'pull':
+                present = True
+                return 0, '', ''
+            if args[:2] == ('image', 'ls'):
+                listed = platform_id if store == 'classic' else index_id
+                return 0, f'{other_id}\n{listed}\n', ''
+            if not present:
+                return 1, '', 'Error response from daemon: No such image'
+            info = {'Id': platform_id, 'Os': 'linux', 'Architecture': '386'}
+            if store == 'containerd':
+                info['Descriptor'] = {
+                    'mediaType': 'application/vnd.oci.image.manifest.v1+json',
+                    'platform': {'os': 'linux', 'architecture': '386'},
+                }
+                if '--platform' not in args:
+                    info = {
+                        'Id': index_id, 'Os': 'linux', 'Architecture': 'amd64',
+                        'Descriptor': {'mediaType': 'application/vnd.oci.image.index.v1+json'},
+                    }
+            return 0, json.dumps(info), ''
+
+        monkeypatch.setattr(DockerRunner, 'run_docker', staticmethod(docker))
+        monkeypatch.setattr(docker_runner, 'IMAGE_RESOLUTION_LOCK', str(tmp_path / 'lock'))
+        caplog.set_level('INFO')
+        resolved = make_runner(dist_arch='i686')._resolve_image_id('linux/386')
+
+        steps = [call[:3] for call in calls]
+        expected = [('image', 'inspect', '--platform')]
+        if not pulled:
+            expected += [('pull', '--platform', 'linux/386'), ('image', 'inspect', '--platform')]
+        expected.append(('image', 'ls', '--no-trunc'))
+        fallback = [
+            record.getMessage() for record in caplog.records
+            if 'not in the Docker image list' in record.getMessage()
+        ]
+        if store == 'classic':
+            assert resolved == (platform_id, '')
+            assert steps == expected
+            assert not fallback
+        else:
+            # The provider finds the index ID in ImageList, docker_container
+            # selects the platform.
+            assert resolved == (index_id, '')
+            assert steps == expected + [('image', 'inspect', '--format')]
+            assert fallback == [
+                f'Image almalinux/9-init:9 for linux/386 is {platform_id}, '
+                'not in the Docker image list (containerd image store), '
+                'using the image index ID'
+            ]
+
+    def test_resolve_image_id_cannot_list_images(self, monkeypatch, tmp_path):
+        def docker(*args, timeout=None):
+            if args[:2] == ('image', 'ls'):
+                return 1, '', 'permission denied\n'
+            return 0, json.dumps({
+                'Id': 'sha256:' + 'a' * 64, 'Os': 'linux', 'Architecture': 'amd64',
+            }), ''
+
+        monkeypatch.setattr(DockerRunner, 'run_docker', staticmethod(docker))
+        monkeypatch.setattr(docker_runner, 'IMAGE_RESOLUTION_LOCK', str(tmp_path / 'lock'))
+        assert make_runner()._resolve_image_id('linux/amd64') == (
+            None, 'Cannot list Docker images: permission denied',
+        )
 
     def test_classic_store_retag_between_resolution_and_apply(self, monkeypatch, tmp_path):
         images = {'linux/amd64': 'sha256:' + 'a' * 64, 'linux/386': 'sha256:' + 'b' * 64}
@@ -393,6 +472,9 @@ class TestInitContainer:
 
         def docker(*args, timeout=None):
             nonlocal tag
+            if args[:2] == ('image', 'ls'):
+                # the image the tag has left stays as <none>:<none>
+                return 0, '\n'.join(images.values()), ''
             platform = args[args.index('--platform') + 1]
             if args[0] == 'pull':
                 tag = platform

@@ -236,6 +236,13 @@ def docker(args):
         if variant:
             info['Variant'] = variant[0]
         out(json.dumps(info) + '\n')
+    if args[:2] == ['image', 'ls']:
+        # the classic store lists every platform image it has
+        out(''.join(
+            image_id(image, platform) + '\n'
+            for image, platforms in local_images().items()
+            for platform in platforms
+        ))
     if command == 'pull':
         image = args[-1]
         add_image_platform(image, option(args, '--platform'))

@@ -320,24 +320,45 @@ class DockerRunner(BaseRunner):
         # Resolve the immutable ID while holding the same lock as other ALTS
         # pulls. Terraform uses the ID and can run after releasing the lock.
         with FileLock(IMAGE_RESOLUTION_LOCK, timeout=IMAGE_PULL_TIMEOUT):
-            image_id, _ = inspect('--platform', platform)
-            if image_id:
-                return image_id, ''
-            self._logger.info('Pulling %s for %s', image, platform)
-            exit_code, stdout, stderr = self.run_docker(
-                'pull', '--platform', platform, image,
-                timeout=IMAGE_PULL_TIMEOUT,
-            )
-            if exit_code != 0:
-                return None, f'Cannot pull {image} for {platform}: {stderr or stdout}'
             image_id, error = inspect('--platform', platform)
-            if not image_id and (
-                'unknown flag: --platform' in error
-                or ('--platform' in error and 'requires API version' in error)
-            ):
+            if not image_id:
+                self._logger.info('Pulling %s for %s', image, platform)
+                exit_code, stdout, stderr = self.run_docker(
+                    'pull', '--platform', platform, image,
+                    timeout=IMAGE_PULL_TIMEOUT,
+                )
+                if exit_code != 0:
+                    return None, f'Cannot pull {image} for {platform}: {stderr or stdout}'
+                image_id, error = inspect('--platform', platform)
+            if image_id:
+                # The Terraform provider takes an image only if its ID is in
+                # ImageList, otherwise it pulls the ID and fails. The classic
+                # store lists the platform image ID; the containerd store
+                # returns the platform manifest digest here, but lists the
+                # index ID.
+                exit_code, stdout, stderr = self.run_docker(
+                    'image', 'ls', '--no-trunc', '--format', '{{.ID}}',
+                )
+                if exit_code != 0:
+                    detail = (stderr or stdout).strip() or f'image ls exited {exit_code}'
+                    return None, f'Cannot list Docker images: {detail}'
+                use_index = image_id not in stdout.split()
+                if use_index:
+                    self._logger.info(
+                        'Image %s for %s is %s, not in the Docker image list '
+                        '(containerd image store), using the image index ID',
+                        image, platform, image_id,
+                    )
+            else:
                 # Docker 28.0 lacks platform-aware inspect. On the classic store
-                # inspect sees the image just pulled. On containerd it returns
-                # the index ID, and ContainerCreate selects the pulled platform.
+                # inspect sees the image just pulled.
+                use_index = (
+                    'unknown flag: --platform' in error
+                    or ('--platform' in error and 'requires API version' in error)
+                )
+            if use_index:
+                # On the containerd store inspect returns the index ID, and
+                # ContainerCreate selects the platform of docker_container.
                 image_id, error = inspect(allow_index=True)
             if image_id:
                 return image_id, ''
