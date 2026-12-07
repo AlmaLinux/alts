@@ -4,6 +4,7 @@ A test task of a build removed from the build system is skipped, a 4xx
 answer to the result callback does not retry the whole task, and a 429
 from the build system is retried after its Retry-After.
 """
+import socket
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import MagicMock, patch
@@ -15,6 +16,7 @@ from alts.worker import tasks
 
 BUILD_ID = '65a1b2c3d4e5f60718293a4b'
 CALLBACK_HREF = f'/api/v1/tests/{BUILD_ID}/65a1b2c3d4e5f60718293a4c/2/result/'
+BUILD_PATH = f'/api/v1/builds/{BUILD_ID}/'
 RETRY_AFTER = 2
 
 
@@ -38,6 +40,13 @@ def _task_params() -> dict:
     }
 
 
+def _closed_port_url() -> str:
+    with socket.socket() as sock:
+        sock.bind(('127.0.0.1', 0))
+        port = sock.getsockname()[1]
+    return f'http://127.0.0.1:{port}/'
+
+
 @pytest.fixture
 def runner_class():
     runner = MagicMock(artifacts={}, uploaded_logs=None, stats={})
@@ -52,10 +61,16 @@ def build_system():
     """
     A local HTTP server standing in for the build system. Answers every
     request with the next status in `statuses` (the last one repeats); a
-    429 carries `Retry-After: 2`. Points CONFIG.bs_host at it. Sleeping
-    is mocked; `state['sleep']` records the waits.
+    429 carries `Retry-After: <retry_after>`. Points CONFIG.bs_host at it.
+    Sleeping is mocked and the 429 jitter is zero; `state['sleep']`
+    records the waits. Request it after `runner_class`, so its sleep mock
+    is the one in effect.
     """
-    state = {'statuses': [200], 'requests': []}
+    state = {
+        'statuses': [200],
+        'retry_after': str(RETRY_AFTER),
+        'requests': [],
+    }
 
     class Handler(BaseHTTPRequestHandler):
         def _answer(self):
@@ -67,7 +82,7 @@ def build_system():
             status = state['statuses'][index]
             self.send_response(status)
             if status == 429:
-                self.send_header('Retry-After', str(RETRY_AFTER))
+                self.send_header('Retry-After', state['retry_after'])
             self.send_header('Content-Length', '0')
             self.end_headers()
 
@@ -82,6 +97,7 @@ def build_system():
     thread.start()
     host = f'http://127.0.0.1:{server.server_port}/'
     with patch.object(tasks.CONFIG, 'bs_host', host), \
+            patch.object(tasks.random, 'uniform', return_value=0), \
             patch.object(tasks.time, 'sleep') as sleep:
         state['sleep'] = sleep
         yield state
@@ -100,9 +116,7 @@ def test_build_exists_only_404_means_missing(
 ):
     build_system['statuses'] = [status_code]
     assert tasks.build_exists(CALLBACK_HREF) is expected
-    assert build_system['requests'] == [
-        ('GET', f'/api/v1/builds/{BUILD_ID}/'),
-    ]
+    assert build_system['requests'] == [('GET', BUILD_PATH)]
 
 
 @pytest.mark.parametrize('statuses, expected', [
@@ -114,24 +128,44 @@ def test_build_exists_retries_429(build_system, statuses, expected):
     assert tasks.build_exists(CALLBACK_HREF) is expected
     assert len(build_system['requests']) == len(statuses)
     # Each 429 waits out the Retry-After the build system sent
-    retries = statuses.count(429)
     assert build_system['sleep'].call_args_list == [
         ((RETRY_AFTER,), {}),
-    ] * retries
+    ] * statuses.count(429)
 
 
 def test_build_exists_runs_tests_when_429_persists(build_system):
     build_system['statuses'] = [429]
     assert tasks.build_exists(CALLBACK_HREF) is True
-    assert len(build_system['requests']) == tasks.BUILD_CHECK_RETRIES + 1
+    retries = tasks.BUILD_CHECK_RATE_LIMIT_RETRIES
+    assert len(build_system['requests']) == retries + 1
+    assert build_system['sleep'].call_count == retries
 
 
-def test_build_exists_on_request_error():
-    with patch.object(
-        tasks.requests.Session, 'get',
-        side_effect=requests.ConnectionError('refused'),
-    ):
+@pytest.mark.parametrize('retry_after, wait', [
+    pytest.param('3600', tasks.RATE_LIMIT_MAX_WAIT, id='capped'),
+    pytest.param(
+        'Wed, 21 Oct 2026 07:28:00 GMT', tasks.RATE_LIMIT_DEFAULT_WAIT,
+        id='http-date',
+    ),
+    pytest.param('-5', 0, id='negative'),
+])
+def test_rate_limit_wait_is_bounded(build_system, retry_after, wait):
+    build_system['statuses'] = [429, 200]
+    build_system['retry_after'] = retry_after
+    assert tasks.build_exists(CALLBACK_HREF) is True
+    build_system['sleep'].assert_called_once_with(wait)
+
+
+def test_build_exists_does_not_retry_connection_errors():
+    with patch.object(tasks.CONFIG, 'bs_host', _closed_port_url()), \
+            patch.object(tasks.time, 'sleep') as sleep, \
+            patch.object(
+                tasks.requests.Session, 'request',
+                autospec=True, wraps=requests.Session.request,
+            ) as request:
         assert tasks.build_exists(CALLBACK_HREF) is True
+    request.assert_called_once()
+    sleep.assert_not_called()
 
 
 @pytest.mark.parametrize('callback_href', [
@@ -140,9 +174,9 @@ def test_build_exists_on_request_error():
     '/api/v1/some/other/callback/',
 ])
 def test_build_exists_without_build_id(callback_href):
-    with patch.object(tasks.requests.Session, 'get') as get:
+    with patch.object(tasks.requests.Session, 'request') as request:
         assert tasks.build_exists(callback_href) is True
-    get.assert_not_called()
+    request.assert_not_called()
 
 
 def test_run_tests_skips_missing_build(runner_class):
@@ -157,33 +191,63 @@ def test_run_tests_skips_missing_build(runner_class):
 def test_run_tests_callback_4xx_is_not_retried(runner_class, status_code):
     with patch.object(tasks, 'build_exists', return_value=True), \
             patch.object(tasks, '_bs_session') as session:
-        session.return_value.post.return_value = _response(status_code)
+        session.return_value.request.return_value = _response(status_code)
         summary = tasks.run_tests(_task_params())
     runner_class.return_value.setup.assert_called_once()
-    session.return_value.post.assert_called_once()
+    session.return_value.request.assert_called_once()
+    session.return_value.close.assert_called_once()
     assert summary is not None
-
-
-@pytest.mark.parametrize('status_code', [429, 500, 502, 503])
-def test_run_tests_callback_busy_or_5xx_is_retried(runner_class, status_code):
-    # Called directly, a task raises the exception it would retry on
-    with patch.object(tasks, 'build_exists', return_value=True), \
-            patch.object(tasks, '_bs_session') as session, \
-            patch.object(tasks.run_tests, 'retry', wraps=tasks.run_tests.retry) as retry:
-        session.return_value.post.return_value = _response(status_code)
-        with pytest.raises(requests.HTTPError):
-            tasks.run_tests(_task_params())
-    retry.assert_called_once()
 
 
 def test_run_tests_callback_waits_out_429(runner_class, build_system):
     build_system['statuses'] = [200, 429, 429, 200]
     summary = tasks.run_tests(_task_params())
     assert summary is not None
-    build_system['sleep'].assert_any_call(RETRY_AFTER)
     assert build_system['requests'] == [
-        ('GET', f'/api/v1/builds/{BUILD_ID}/'),
+        ('GET', BUILD_PATH),
         ('POST', CALLBACK_HREF),
         ('POST', CALLBACK_HREF),
         ('POST', CALLBACK_HREF),
     ]
+    # The 5-10 s spread before the runner starts, then one wait per 429
+    waits = [c.args[0] for c in build_system['sleep'].call_args_list]
+    assert waits[1:] == [RETRY_AFTER, RETRY_AFTER]
+
+
+@pytest.mark.parametrize('status_code, attempts', [
+    pytest.param(429, tasks.CALLBACK_RATE_LIMIT_RETRIES + 1, id='429'),
+    pytest.param(502, tasks.CALLBACK_RETRIES + 1, id='502'),
+])
+def test_run_tests_callback_retries_task_when_status_persists(
+    runner_class, build_system, status_code, attempts,
+):
+    # Called directly, a task raises the exception it would retry on
+    build_system['statuses'] = [200, status_code]
+    with patch.object(
+        tasks.run_tests, 'retry', wraps=tasks.run_tests.retry,
+    ) as retry:
+        with pytest.raises(requests.HTTPError):
+            tasks.run_tests(_task_params())
+    retry.assert_called_once()
+    posts = [r for r in build_system['requests'] if r[0] == 'POST']
+    assert len(posts) == attempts
+
+
+@pytest.mark.parametrize('status_code', [500, 503])
+def test_run_tests_callback_5xx_is_retried(runner_class, status_code):
+    with patch.object(tasks, 'build_exists', return_value=True), \
+            patch.object(tasks, '_bs_session') as session, \
+            patch.object(tasks.run_tests, 'retry', wraps=tasks.run_tests.retry) as retry:
+        session.return_value.request.return_value = _response(status_code)
+        with pytest.raises(requests.HTTPError):
+            tasks.run_tests(_task_params())
+    retry.assert_called_once()
+
+
+def test_run_tests_callback_connection_error_is_retried(runner_class):
+    with patch.object(tasks, 'build_exists', return_value=True), \
+            patch.object(tasks.CONFIG, 'bs_host', _closed_port_url()), \
+            patch.object(tasks.run_tests, 'retry', wraps=tasks.run_tests.retry) as retry:
+        with pytest.raises(requests.ConnectionError):
+            tasks.run_tests(_task_params())
+    retry.assert_called_once()
