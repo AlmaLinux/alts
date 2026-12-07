@@ -85,14 +85,6 @@ BUILD_CHECK_RATE_LIMIT_RETRIES = 3
 CALLBACK_RATE_LIMIT_RETRIES = 20
 
 
-def _bs_session(retry: Retry) -> requests.Session:
-    session = requests.Session()
-    adapter = requests.adapters.HTTPAdapter(max_retries=retry)
-    session.mount('http://', adapter)
-    session.mount('https://', adapter)
-    return session
-
-
 def _rate_limit_wait(response: requests.Response) -> float:
     """
     Returns the seconds to wait after a 429: the response's Retry-After,
@@ -518,14 +510,20 @@ def run_tests(self, task_params: dict):
             # _send_bs_request (urllib3 must not act on its Retry-After).
             # Once retries run out the last answer is checked below, so
             # a 502 or 429 that never cleared retries the whole task.
-            with _bs_session(Retry(
+            retries = Retry(
                 total=CALLBACK_RETRIES,
                 backoff_factor=5,
                 status_forcelist=[502],
                 allowed_methods=['POST'],
                 raise_on_status=False,
                 respect_retry_after_header=False,
-            )) as session:
+            )
+            retry_adapter = requests.adapters.HTTPAdapter(
+                max_retries=retries,
+            )
+            with requests.Session() as session:
+                session.mount('http://', retry_adapter)
+                session.mount('https://', retry_adapter)
                 response = _send_bs_request(
                     session,
                     'POST',
