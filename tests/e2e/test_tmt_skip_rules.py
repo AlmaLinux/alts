@@ -107,6 +107,42 @@ def test_single_phase_plan_keeps_the_full_test_name(flow: Flow, tmp_path: Path):
     assert result['tmt_tests']['plans'][:2] == PLAN_COUNTS
 
 
+def test_single_phase_rule_with_the_phase_name_cut_off(flow: Flow, tmp_path: Path):
+    """
+    The rule tmt_test_/skipme names the test of the only phase e2e of
+    the gating plan without the phase: tmt names it /e2e/skipme there,
+    with no phase prefix, the rule doesn't match it. The test runs and
+    isn't in skipped_tests.
+    """
+    scenario = scenario_copy(
+        tmp_path,
+        'e2e-plans',
+        phases={GATING: ['e2e']},
+        plans_export=[
+            {'name': GATING, 'discover': {
+                'how': 'fmf', 'name': 'e2e', 'test': ['^/e2e/(pass|fail|skipme)$'],
+            }},
+            {'name': INFO, 'discover': {
+                'how': 'fmf', 'test': ['^/e2e/(pass|warn|skipped-by-tmt)$'],
+            }},
+            {'name': '/plans/e2e/internal', 'discover': {
+                'how': 'fmf', 'url': 'https://gitlab.com/redhat/rhel/tests/grep',
+            }},
+        ],
+    )
+    payload = load_payload('e2e-plans')
+    payload['skipped_tests'] = ['tmt_test_/skipme']
+    result = flow.run(scenario, payload)
+
+    (tmt_run,) = flow.tmt_runs()
+    assert tmt_run['executed'] == {
+        GATING: ['/e2e/pass', '/e2e/fail', '/e2e/skipme'],
+        INFO: ['/e2e/pass', '/e2e/warn', '/e2e/skipped-by-tmt'],
+    }
+    assert 'tmt_test_/e2e/skipme' in result['tmt']
+    assert 'tmt_test_/e2e/skipme' not in result['skipped_tests']
+
+
 def test_rule_with_phase_prefix_stays_in_its_phase_and_plan(flow: Flow, tmp_path: Path):
     """
     The rule names the reboot test of the cups-public phase. The phase
