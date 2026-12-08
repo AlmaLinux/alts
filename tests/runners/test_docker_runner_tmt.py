@@ -663,6 +663,26 @@ def get_tmt_command(runner: FakeDockerRunner) -> List[str]:
     return commands[0]
 
 
+def get_selected_tests(runner: FakeDockerRunner, names: List[str]) -> List[str]:
+    """
+    The names (without the discover phase prefix) the tmt run selects:
+    the skips are applied by "tests --name" of a single run, the tests
+    are discovered in another run directory first.
+    """
+    discover = [
+        list(cmd) for cmd in runner.commands
+        if 'tmt' in cmd and 'discover' in cmd and 'provision' not in cmd
+    ]
+    assert len(discover) == 1
+    assert discover[0][discover[0].index('--id') + 1] == '/var/tmp/tmt/discover'
+    cmd = get_tmt_command(runner)
+    assert cmd[cmd.index('--id') + 1] == '/var/tmp/tmt/run'
+    assert runner.filtered == {}
+    tests = cmd[cmd.index('tests'):]
+    assert tests[:2] == ['tests', '--name'] and len(tests) == 3
+    return [name for name in names if re.search(tests[2], name)]
+
+
 class TestRunTmtTests:
     def test_run_tmt_tests(
         self,
@@ -704,9 +724,12 @@ class TestRunTmtTests:
         assert 'component=chrony' in cmd
         # The internal plan is not run, the skipped test is left out
         # of the tmt run
-        assert cmd[cmd.index('plans'):] == ['plans', '--name', '^/plans/tier1/public$']
-        selected, = runner.filtered.values()
-        assert [item['name'] for item in selected if item.get('enabled', True)] == ['/Sanity/basic', '/Sanity/reboot-other']
+        assert cmd[cmd.index('plans'):cmd.index('tests')] == [
+            'plans', '--name', '^/plans/tier1/public$',
+        ]
+        assert get_selected_tests(
+            runner, ['/Sanity/basic', '/Sanity/reboot', '/Sanity/reboot-other'],
+        ) == ['/Sanity/basic', '/Sanity/reboot-other']
 
         assert runner.skipped_tmt_tests == [
             'tmt_test_/Sanity/reboot',
@@ -807,10 +830,9 @@ class TestRunTmtTests:
             skipped_tests=[skip_rule],
         )
         assert exit_code == 0, stderr
-        selected, = runner.filtered.values()
-        assert [item['name'] for item in selected if item.get('enabled', True)] == [
-            '/cups-public/Sanity/basic-commands', '/cups-filters-public/Sanity/smoke',
-        ]
+        assert get_selected_tests(runner, [
+            '/Sanity/basic-commands', '/Sanity/cups-systemd-units-smoke', '/Sanity/smoke',
+        ]) == ['/Sanity/basic-commands', '/Sanity/smoke']
         assert runner.skipped_tmt_tests == [
             'tmt_test_/cups-public/Sanity/cups-systemd-units-smoke',
         ]
@@ -819,6 +841,43 @@ class TestRunTmtTests:
             'tmt_test_/cups-public/Sanity/basic-commands',
         ]
         assert 'is skipped but has run' not in stdout
+
+    def test_same_name_in_another_phase_is_skipped_too(self, tmp_path, monkeypatch):
+        """
+        tmt selects tests by the name without the discover phase prefix:
+        a rule for /one/Sanity/reboot leaves /two/Sanity/reboot out as
+        well, ALTS reports it as skipped and says why.
+        """
+        monkeypatch.setattr(
+            FakeDockerRunner,
+            'discovered_yaml',
+            '- name: /one/Sanity/reboot\n  discover-phase: one\n'
+            '- name: /two/Sanity/reboot\n  discover-phase: two\n'
+            '- name: /two/Sanity/basic\n  discover-phase: two\n',
+        )
+        monkeypatch.setattr(FakeDockerRunner, 'tmt_run', (0, 'tmt output', ''))
+        runner = make_fake_runner(
+            tmp_path,
+            monkeypatch,
+            {'/plans/tier1/public': '- name: /two/Sanity/basic\n  result: pass\n'},
+        )
+        exit_code, stdout, stderr = runner.run_tmt_tests(
+            PUBLIC_TESTS, skipped_tests=['tmt_test_/one/Sanity/reboot'],
+        )
+        assert exit_code == 0, stderr
+        assert get_selected_tests(runner, ['/Sanity/reboot', '/Sanity/basic']) == [
+            '/Sanity/basic',
+        ]
+        assert runner.skipped_tmt_tests == [
+            'tmt_test_/one/Sanity/reboot',
+            'tmt_test_/two/Sanity/reboot',
+        ]
+        assert (
+            '/two/Sanity/reboot of /plans/tier1/public is skipped too: tmt '
+            'selects tests by the name /Sanity/reboot, which a skipped test '
+            'has as well'
+        ) in stdout
+        assert sorted(runner.artifacts['tmt']) == ['tmt_test_/two/Sanity/basic']
 
     def test_skipped_test_that_has_run_fails_the_plan(self, tmp_path, monkeypatch):
         runner = make_fake_runner(tmp_path, monkeypatch, {'/plans/tier1/public': RESULTS_YAML})

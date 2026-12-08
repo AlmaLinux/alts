@@ -189,9 +189,10 @@ def test_live_skipped_tmt_test(flow: Flow):
     payload = component_payload('e2e-plans')
     assert payload['skipped_tests'] == ['tmt_test_/e2e/skipme']
     result = run_live(flow, 'e2e-plans')
+    # The tmt command is the one ALTS ran on the stand: a single run
+    # leaves the test out by name
     (command,) = tmt_exec_commands(flow)
-    assert command == real_tmt_command('e2e-plans')[:-3]
-    # ALTS removed the test from the saved discovery state before resuming tmt.
+    assert command == real_tmt_command('e2e-plans')
     (tmt_run,) = flow.tmt_runs()
     assert tmt_run['executed'] == {
         '/plans/e2e/gating': ['/e2e/pass'],

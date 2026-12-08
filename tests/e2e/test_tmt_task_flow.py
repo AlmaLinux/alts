@@ -466,7 +466,7 @@ def test_synthetic_plans(
         r'^/plans/e2e/gating$',
         r'^/plans/e2e/info$',
     ]
-    assert tmt_run['test_regexes'] == []
+    assert tmt_run['test_regexes'] == [r'^(?!(?:/e2e/skipme)$)']
     assert tmt_run['executed'] == {
         '/plans/e2e/gating': ['/e2e/pass', '/e2e/fail'],
         '/plans/e2e/info': ['/e2e/pass', '/e2e/warn', '/e2e/skipped-by-tmt'],
@@ -542,12 +542,13 @@ def test_reboot_stops_container(flow: Flow, tmp_path: Path):
         },
     }
     tmt_tests = result['tmt_tests']
-    # The info plan has no results: the stage itself has failed
+    # The info plan has no results: the stage itself has failed. tmt has
+    # died before the plan, the run has nothing of it
     assert tmt_tests['success'] is False
     assert tmt_tests['tmt_exit_code'] == 143
     assert tmt_tests['plans'] == [
         {'name': '/plans/e2e/gating', 'error': 'execute failed'},
-        {'name': '/plans/e2e/info', 'error': 'provision failed'},
+        {'name': '/plans/e2e/info', 'error': 'plan not run'},
         {'name': '/plans/e2e/internal', 'error': 'excluded: internal plan'},
     ]
     assert result['stop_environment'] == {'success': True}

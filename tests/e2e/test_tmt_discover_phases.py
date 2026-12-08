@@ -89,17 +89,25 @@ def test_skipped_reboot_test_is_not_run(
     # the phase in discover-phase (tmt 1.26: discover_phase)
     (discover,) = flow.tmt_runs(discover_only=True)
     assert discover['plan_regexes'] == [r'^/plans/tier2\-tier3/public$']
-    tests_yaml = Path(
-        flow.state, 'containers', next(iter(flow.containers())), 'fs',
-        'var/tmp/tmt/run', PLAN.lstrip('/'), 'discover', 'tests.yaml',
+    fs = Path(flow.state, 'containers', next(iter(flow.containers())), 'fs')
+    tests_yaml = (
+        fs / 'var/tmp/tmt/discover' / PLAN.lstrip('/') / 'discover' / 'tests.yaml'
     ).read_text()
     assert f'{phase_key}: cups-public' in tests_yaml
+    assert REBOOT_TEST in [test['name'] for test in yaml.safe_load(tests_yaml)]
 
+    # A single tmt run leaves the reboot test out by the name without the
+    # phase prefix, it doesn't resume the discovery run (on tmt 1.26 a
+    # resumed run loses the beakerlib libraries of the tests)
     (tmt_run,) = flow.tmt_runs()
-    assert tmt_run['test_regexes'] == []
-    assert next(test for test in yaml.safe_load(tests_yaml)
-                if test["name"] == REBOOT_TEST)["enabled"] is False
+    assert tmt_run['test_regexes'] == [
+        r'^(?!(?:/Sanity/cups\-systemd\-units\-smoke)$)',
+    ]
     assert tmt_run['executed'] == {PLAN: OTHER_TESTS}
+    run_tests = yaml.safe_load(
+        (fs / 'var/tmp/tmt/run' / PLAN.lstrip('/') / 'discover' / 'tests.yaml').read_text(),
+    )
+    assert [test['name'] for test in run_tests] == OTHER_TESTS
 
     assert result['skipped_tests'] == [f'tmt_test_{REBOOT_TEST}']
     assert {

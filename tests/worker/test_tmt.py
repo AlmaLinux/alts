@@ -8,14 +8,16 @@ from alts.worker.tmt import (
     DiscoveredTest,
     TmtResult,
     build_distro_context,
+    build_excluded_names_regex,
     build_tmt_command,
     build_tmt_context,
     count_outcomes,
+    exclude_skipped_tests,
     extract_step_errors,
-    filter_discovered_tests,
     find_internal_plans,
     is_tmt_test_skipped,
     make_result_keys,
+    parse_discovered_tests,
     parse_os_release,
     parse_step_status,
     read_output_tail,
@@ -194,6 +196,28 @@ def test_build_tmt_command_el8():
     assert not re.search(cmd[-1], '/plans/tier1/internal')
 
 
+def test_build_tmt_command_excluded_names():
+    regex = build_excluded_names_regex(['/Sanity/reboot'])
+    cmd = build_tmt_command(
+        ['/plans/tier1/public'], {}, test_filter='tier: 1',
+        test_name_regex=regex,
+    )
+    assert cmd[-5:] == ['tests', '--filter', 'tier: 1', '--name', regex]
+    cmd = build_tmt_command(['/plans/tier1/public'], {}, test_name_regex=regex)
+    assert cmd[-3:] == ['tests', '--name', regex]
+
+
+def test_build_excluded_names_regex():
+    assert build_excluded_names_regex([]) is None
+    regex = build_excluded_names_regex(['/a.b+c(d)', '/Sanity/x', '/Sanity/x'])
+    # tmt matches it with re.search() against the name without the
+    # discover phase prefix
+    assert not re.search(regex, '/a.b+c(d)')
+    assert not re.search(regex, '/Sanity/x')
+    for name in ('/aXb+c(d)', '/Sanity/x-2', '/Sanity', '/Other/Sanity/x'):
+        assert re.search(regex, name)
+
+
 def test_find_internal_plans():
     exported = [
         {
@@ -308,17 +332,38 @@ def test_malformed_results_are_not_zero(text):
 
 
 @pytest.mark.parametrize('phase_key', ['discover-phase', 'discover_phase'])
-def test_skip_duplicate_name_in_only_one_phase(phase_key):
-    raw = [
+def test_parse_discovered_tests(phase_key):
+    text = yaml.safe_dump([
         {'name': f'/{phase}/same', phase_key: phase, 'serial-number': index}
         for index, phase in enumerate(('one', 'two'), 1)
+    ])
+    assert parse_discovered_tests(text) == [
+        DiscoveredTest('/one/same', 'one'), DiscoveredTest('/two/same', 'two'),
     ]
-    state, skipped = filter_discovered_tests(yaml.safe_dump(raw), ['tmt_test_/one/same'])
-    assert state == [dict(raw[0], enabled=False), raw[1]]
-    assert skipped == [DiscoveredTest('/one/same', 'one')]
-    state, skipped = filter_discovered_tests(yaml.safe_dump(raw), ['tmt_test_/same'])
-    assert state == []
-    assert len(skipped) == 2
+    assert parse_discovered_tests('[]') == []
+    with pytest.raises(ValueError):
+        parse_discovered_tests('- name: /a')
+
+
+def test_skip_duplicate_name_in_one_phase_skips_both():
+    """
+    tmt selects tests by the name without the discover phase prefix, in
+    every phase and plan: a test with the name of a skipped one in
+    another phase or plan can't be run without it.
+    """
+    discovered = {
+        '/plans/a': [DiscoveredTest('/one/same', 'one'), DiscoveredTest('/two/same', 'two'),
+                     DiscoveredTest('/two/other', 'two')],
+        '/plans/b': [DiscoveredTest('/same', 'default-0')],
+        '/plans/c': [DiscoveredTest('/other', 'default-0')],
+    }
+    excluded, names = exclude_skipped_tests(discovered, ['tmt_test_/one/same'])
+    assert names == ['/same']
+    assert excluded == {
+        '/plans/a': [DiscoveredTest('/one/same', 'one'), DiscoveredTest('/two/same', 'two')],
+        '/plans/b': [DiscoveredTest('/same', 'default-0')],
+    }
+    assert exclude_skipped_tests(discovered, ['tmt_test_/none']) == ({}, [])
 
 
 @pytest.mark.parametrize(
@@ -419,8 +464,17 @@ def test_skip_rules_with_phase_prefix(
         {'name': test.name, 'discover-phase': test.phase}
         for test in CUPS_DISCOVERED
     ])
-    _, matches = filter_discovered_tests(state, skipped_tests)
-    assert [test.name for test in matches] == excluded
+    discovered = {'/plans/all/public': parse_discovered_tests(state)}
+    matches, names = exclude_skipped_tests(discovered, skipped_tests)
+    assert [
+        test.name for test in matches.get('/plans/all/public', [])
+    ] == excluded
+    regex = build_excluded_names_regex(names)
+    run = [
+        test.name for test in CUPS_DISCOVERED
+        if not regex or re.search(regex, test.filter_name)
+    ]
+    assert run == [test.name for test in CUPS_DISCOVERED if test.name not in excluded]
 
 
 def test_make_result_keys():

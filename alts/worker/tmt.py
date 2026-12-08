@@ -23,7 +23,7 @@ __all__ = [
     'build_tmt_context',
     'build_distro_context',
     'extract_step_errors',
-    'filter_discovered_tests',
+    'exclude_skipped_tests',
     'find_internal_plans',
     'get_tmt_test_key',
     'is_tmt_test_skipped',
@@ -51,6 +51,8 @@ TMT_ENVIRONMENT = {'HOME': TMT_HOME, 'PATH': TMT_PATH}
 # tmt work directory like in CentOS CI: the test user can't read
 # the test files in the home directory of root
 TMT_RUN_DIR = '/var/tmp/tmt/run'
+# Discovery of the tests the skip rules leave out of the run
+TMT_DISCOVER_DIR = '/var/tmp/tmt/discover'
 TMT_TESTS_DIR = '/var/tmp/tmt-tests'
 # Where CentOS CI puts the RPMs of the build, tests look for them there
 TEST_ARTIFACTS_DIR = '/var/share/test-artifacts'
@@ -227,11 +229,12 @@ def build_tmt_command(
     run_dir: str = TMT_RUN_DIR,
     timeout: Optional[int] = None,
     discover_only: bool = False,
+    test_name_regex: Optional[str] = None,
 ) -> List[str]:
     """
     tmt [--feeling-safe] -c ... run --id DIR -e HOME=/root -e PATH=... --all
         provision --how local plans --name ^PLAN$ ...
-        [tests --filter FILTER]
+        [tests [--filter FILTER] [--name REGEX]]
 
     --feeling-safe: tmt >= 1.77 refuses "provision --how local" without
     it, tmt 1.26 from EPEL 8 doesn't know it (ALTS-6).
@@ -258,9 +261,26 @@ def build_tmt_command(
     cmd.append('plans')
     for plan in plans:
         cmd.extend(['--name', plan_name_regex(plan)])
+    if test_filter or test_name_regex:
+        cmd.append('tests')
     if test_filter:
-        cmd.extend(['tests', '--filter', test_filter])
+        cmd.extend(['--filter', test_filter])
+    if test_name_regex:
+        cmd.extend(['--name', test_name_regex])
     return cmd
+
+
+def build_excluded_names_regex(names: Iterable[str]) -> Optional[str]:
+    """
+    Regex for "tmt run tests --name" that selects every test except the
+    named ones. tmt 1.26 (EPEL 8) has no "tests --exclude", so it's a
+    negative lookahead, matched with re.search() against the test name
+    without the discover phase prefix.
+    """
+    names = sorted(set(names))
+    if not names:
+        return None
+    return f'^(?!(?:{"|".join(re.escape(name) for name in names)})$)'
 
 
 def _iter_strings(data: Any) -> Iterable[str]:
@@ -335,24 +355,40 @@ def read_discovered_tests(text: str) -> List[dict]:
     return data
 
 
-def filter_discovered_tests(
-    text: str, skipped_tests: List[str],
-) -> Tuple[List[dict], List[DiscoveredTest]]:
-    # Preserve the phase entries. tmt 1.26 looks up every phase by name
-    # when resuming a run, even when it has no enabled tests left.
-    raw = read_discovered_tests(text)
-    excluded = []
-    for entry in raw:
-        test = DiscoveredTest(
+def parse_discovered_tests(text: str) -> List[DiscoveredTest]:
+    return [
+        DiscoveredTest(
             entry['name'], entry.get('discover-phase') or entry['discover_phase'],
         )
-        if is_tmt_test_skipped(test.name, skipped_tests, test.filter_name):
-            entry['enabled'] = False
-            excluded.append(test)
-    if not any(entry.get('enabled', True) for entry in raw):
-        # Let tmt finish a zero-test plan directly after discover.
-        return [], excluded
-    return raw, excluded
+        for entry in read_discovered_tests(text)
+    ]
+
+
+def exclude_skipped_tests(
+    discovered: Dict[str, List[DiscoveredTest]],
+    skipped_tests: Iterable[str],
+) -> Tuple[Dict[str, List[DiscoveredTest]], List[str]]:
+    """
+    The discovered tests of the plans the skip rules leave out of the
+    run and the names "tmt run tests --name" has to leave out.
+
+    tmt selects the tests by the name without the discover phase prefix
+    in every phase and plan of the run, so a test with the name of a
+    skipped one in another phase or plan is left out as well.
+    """
+    skipped_tests = list(skipped_tests)
+    names = {
+        test.filter_name
+        for tests in discovered.values()
+        for test in tests
+        if is_tmt_test_skipped(test.name, skipped_tests, test.filter_name)
+    }
+    excluded = {}
+    for plan, tests in discovered.items():
+        plan_excluded = [test for test in tests if test.filter_name in names]
+        if plan_excluded:
+            excluded[plan] = plan_excluded
+    return excluded, sorted(names)
 
 
 def read_plan_results(text: str, plan: str) -> List[TmtResult]:

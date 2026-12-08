@@ -73,16 +73,19 @@ from alts.worker.executors.command import CommandExecutor
 from alts.worker.executors.shell import ShellExecutor
 from alts.worker.tmt import (
     TEST_ARTIFACTS_DIR,
+    TMT_DISCOVER_DIR,
     TMT_RUN_DIR,
     TMT_SECTION_NAME,
     TMT_STAGE_NAME,
     TMT_TESTS_DIR,
+    DiscoveredTest,
     TmtResult,
+    build_excluded_names_regex,
     build_tmt_command,
     build_tmt_context,
     count_outcomes,
+    exclude_skipped_tests,
     extract_step_errors,
-    filter_discovered_tests,
     find_internal_plans,
     format_result_summary,
     get_output_log,
@@ -91,6 +94,7 @@ from alts.worker.tmt import (
     is_tmt_test_skipped,
     make_result_keys,
     parse_exported_plans,
+    parse_discovered_tests,
     parse_os_release,
     parse_step_status,
     plan_name_regex,
@@ -1721,16 +1725,15 @@ class BaseRunner(object):
             log.append(f'"tmt plans export" has failed:\n{stderr}')
         return find_internal_plans(plans, exported)
 
-    def _filter_tmt_discovery(
+    def _read_tmt_discovery(
         self,
         plans: List[str],
-        skipped_tests: List[str],
-    ) -> Tuple[Dict[str, str], Dict[str, set]]:
-        """Apply skips to the saved run state before any tests can execute."""
+    ) -> Tuple[Dict[str, str], Dict[str, List[DiscoveredTest]]]:
+        """The tests "tmt run discover" has found in TMT_DISCOVER_DIR."""
         errors = {}
-        excluded_names = {}
+        discovered = {}
         for plan in plans:
-            path = f'{TMT_RUN_DIR}{plan}/discover'
+            path = f'{TMT_DISCOVER_DIR}{plan}/discover'
             try:
                 code, status, _ = self.exec_command('cat', f'{path}/step.yaml')
                 if code or parse_step_status(status) != 'done':
@@ -1740,30 +1743,10 @@ class BaseRunner(object):
                 if code:
                     errors[plan] = f'Cannot read discovered tests: {err}'
                     continue
-                selected, excluded = filter_discovered_tests(text, skipped_tests)
+                discovered[plan] = parse_discovered_tests(text)
             except (ValueError, yaml.YAMLError) as exc:
                 errors[plan] = str(exc)
-                continue
-            if excluded:
-                with tempfile.NamedTemporaryFile(mode='w', dir=self._work_dir) as filtered:
-                    yaml.safe_dump(selected, filtered)
-                    filtered.flush()
-                    code, _, err = self.copy_to_env(filtered.name, f'{path}/tests.yaml')
-                if code:
-                    errors[plan] = f'Cannot save skipped tests: {err}'
-                    continue
-                # Newer tmt writes pending results during discovery and
-                # retains them on resume. Rebuild them from the filtered list.
-                code, _, err = self.exec_command(
-                    'rm', '-f', f'{TMT_RUN_DIR}{plan}/execute/results.yaml',
-                )
-                if code:
-                    errors[plan] = f'Cannot reset pending tmt results: {err}'
-                    continue
-                excluded_names[plan] = {test.name for test in excluded}
-                for test in excluded:
-                    self._add_skipped_tmt_test(get_tmt_test_key(test.name))
-        return errors, excluded_names
+        return errors, discovered
 
     @staticmethod
     def _read_tmt_plan(
@@ -1936,16 +1919,22 @@ class BaseRunner(object):
             'timeout': CONFIG.tmt_exec_timeout,
         }
         excluded_names = {}
+        test_name_regex = None
         if has_test_skips(skipped_tests):
-            # Resume the exact same run. Both supported tmt versions load the
-            # completed discover step from tests.yaml instead of discovering
-            # again, so duplicate names in different phases remain distinct.
+            # The skipped tests are left out by name in a single tmt run.
+            # Resuming a run after editing discover/tests.yaml loses the
+            # beakerlib libraries of the tests on tmt 1.26: it rebuilds
+            # metadata.yaml from tests.yaml, which keeps only the packages
+            # of the libraries, and "rlImport --all" finds nothing.
             discover_code, discover_out, discover_err = self.exec_command(
-                *build_tmt_command(plans, context, discover_only=True, **command_options),
+                *build_tmt_command(
+                    plans, context, discover_only=True,
+                    run_dir=TMT_DISCOVER_DIR, **command_options,
+                ),
                 workdir=remote_src,
                 timeout=CONFIG.tmt_exec_timeout + 300,
             )
-            filter_errors, excluded_names = self._filter_tmt_discovery(plans, skipped_tests)
+            filter_errors, discovered = self._read_tmt_discovery(plans)
             if discover_code or filter_errors:
                 report['tmt_exit_code'] = discover_code
                 for plan, error in filter_errors.items():
@@ -1955,11 +1944,25 @@ class BaseRunner(object):
                     )
                 log.extend(['tmt discovery output:', discover_out, discover_err])
                 return 1, '\n'.join(log), 'Cannot apply tmt skips before execution'
+            excluded, names = exclude_skipped_tests(discovered, skipped_tests)
+            test_name_regex = build_excluded_names_regex(names)
+            for plan, tests in excluded.items():
+                excluded_names[plan] = {test.name for test in tests}
+                for test in tests:
+                    self._add_skipped_tmt_test(get_tmt_test_key(test.name))
+                    if not is_tmt_test_skipped(test.name, skipped_tests, test.filter_name):
+                        log.append(
+                            f'{test.name} of {plan} is skipped too: tmt selects '
+                            f'tests by the name {test.filter_name}, which a '
+                            'skipped test has as well'
+                        )
             if self._skipped_tmt_tests:
                 log.append('Skipped tests:')
                 log.extend(f'  {key}' for key in self._skipped_tmt_tests)
 
-        cmd = build_tmt_command(plans, context, **command_options)
+        cmd = build_tmt_command(
+            plans, context, test_name_regex=test_name_regex, **command_options,
+        )
         log.append(f'Command: {" ".join(shlex.quote(arg) for arg in cmd)}')
         self._logger.info('Running tmt tests on %s', self.env_name)
         try:
