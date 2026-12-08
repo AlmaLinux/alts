@@ -10,7 +10,7 @@ import re
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 import yaml
 
@@ -25,10 +25,12 @@ __all__ = [
     'build_tmt_context',
     'build_distro_context',
     'extract_step_errors',
-    'exclude_skipped_tests',
+    'TmtSkipRules',
+    'exclude_from_discover',
     'find_internal_plans',
     'get_tmt_test_key',
-    'is_tmt_test_skipped',
+    'plan_discover_phases',
+    'result_phase',
     'parse_os_release',
     'parse_step_status',
     'read_output_tail',
@@ -134,27 +136,13 @@ class TmtDirs:
 
 @dataclass(frozen=True)
 class DiscoveredTest:
-    """
-    A test of discover/tests.yaml of a plan.
+    """A test of discover/tests.yaml of a plan."""
 
-    In a plan with several discover phases tmt names a test
-    /<phase>/<name> in the results, but "tmt run tests --name" matches
-    the name without the phase prefix (tmt applies it inside the phase,
-    before adding the prefix).
-    """
-
-    # As in the results
+    # As in the results: /<phase>/<name> in a plan with several discover
+    # phases, <name> in a plan with one
     name: str
     # discover phase of the test
     phase: str = ''
-
-    @property
-    def filter_name(self) -> str:
-        """The name "tmt run tests --name" sees: without the phase prefix."""
-        prefix = f'/{self.phase}/'
-        if self.phase and self.name.startswith(prefix):
-            return self.name[len(prefix) - 1:]
-        return self.name
 
 
 def get_tmt_test_key(name: str) -> str:
@@ -162,32 +150,136 @@ def get_tmt_test_key(name: str) -> str:
     return f'{TMT_TEST_PREFIX}{name}'
 
 
-def has_test_skips(skipped_tests: Iterable[str]) -> bool:
-    return any(
-        rule.startswith(TMT_TEST_PREFIX) and len(rule) > len(TMT_TEST_PREFIX)
-        for rule in skipped_tests
-    )
+def _glob_tokens(pattern: str) -> Tuple[str, ...]:
+    """
+    An fnmatch pattern split into '*', '?', [...] sets and characters,
+    as fnmatch reads it: '[' without a closing ']' is a character.
+    """
+    tokens = []
+    i = 0
+    while i < len(pattern):
+        if pattern[i] == '[':
+            j = i + 1
+            if j < len(pattern) and pattern[j] == '!':
+                j += 1
+            if j < len(pattern) and pattern[j] == ']':
+                j += 1
+            j = pattern.find(']', j)
+            if j != -1:
+                tokens.append(pattern[i:j + 1])
+                i = j + 1
+                continue
+        tokens.append(pattern[i])
+        i += 1
+    return tuple(tokens)
 
 
-def is_tmt_test_skipped(
-    name: str,
-    skipped_tests: Iterable[str],
-    filter_name: Optional[str] = None,
-) -> bool:
+def _token_regex(token: str) -> str:
     """
-    Whether a skip rule matches the test: by the name of the results or
-    by the name without the discover phase prefix (filter_name), so a
-    rule may use either of them.
+    Regex of a token of _glob_tokens(). Only what the re module of
+    Python 3.6 knows: tmt 1.26 of EPEL 8 runs there.
     """
-    keys = {get_tmt_test_key(name)}
-    if filter_name:
-        keys.add(get_tmt_test_key(filter_name))
-    return any(
-        fnmatch.fnmatchcase(key, test)
-        for test in skipped_tests
-        if test.startswith(TMT_TEST_PREFIX)
-        for key in keys
-    )
+    if token == '*':
+        return '.*'
+    if token == '?':
+        return '.'
+    if len(token) > 1:
+        body = token[1:-1]
+        negate = body.startswith('!')
+        if negate:
+            body = body[1:]
+        body = re.sub(r'([\\&~|\[])', r'\\\1', body)
+        if not negate and body.startswith('^'):
+            body = '\\' + body
+        return f'[{"^" if negate else ""}{body}]'
+    return re.escape(token)
+
+
+def _glob_regex(tokens: Iterable[str]) -> str:
+    return ''.join(_token_regex(token) for token in tokens)
+
+
+def _strip_glob_prefix(tokens: Tuple[str, ...], prefix: str) -> Set[Tuple[str, ...]]:
+    """
+    Patterns of the rest of a name: the pattern matches prefix + rest
+    if and only if one of them matches rest.
+    """
+    states = {tokens}
+    for char in prefix:
+        states = {rest for state in states for rest in _glob_step(state, char)}
+    return states
+
+
+def _glob_step(tokens: Tuple[str, ...], char: str) -> Set[Tuple[str, ...]]:
+    if not tokens:
+        return set()
+    head, rest = tokens[0], tokens[1:]
+    if head == '*':
+        # '*' takes the character and stays, or matches nothing
+        return {tokens} | _glob_step(rest, char)
+    if head == char or head == '?' or (
+        len(head) > 1 and re.fullmatch(_token_regex(head), char)
+    ):
+        return {rest}
+    return set()
+
+
+class TmtSkipRules:
+    """
+    The tmt_test_<pattern> rules of skipped_tests (D-9): fnmatch
+    patterns of the test names of the results, /<phase>/<name> in a
+    plan with several discover phases. In such a plan a rule may give
+    the name without the phase prefix too, then it applies in every
+    phase.
+    """
+
+    def __init__(self, skipped_tests: Iterable[str]):
+        self.patterns = sorted({
+            rule[len(TMT_TEST_PREFIX):]
+            for rule in skipped_tests
+            if rule.startswith(TMT_TEST_PREFIX) and len(rule) > len(TMT_TEST_PREFIX)
+        })
+        self._tokens = [_glob_tokens(pattern) for pattern in self.patterns]
+        # One regex for all the rules: fnmatch compiles a pattern per call
+        # and keeps only the last 256 or so
+        self._regex = (
+            re.compile(f'(?s:{"|".join(_glob_regex(t) for t in self._tokens)})\\Z')
+            if self.patterns else None
+        )
+
+    def __bool__(self) -> bool:
+        return bool(self.patterns)
+
+    def match(self, name: str, phase: Optional[str] = None) -> bool:
+        """
+        Whether a rule matches the test name of the results; phase: the
+        discover phase of the test if its plan has several, the name
+        without the /<phase> prefix is matched too.
+        """
+        if self._regex is None:
+            return False
+        if self._regex.match(name):
+            return True
+        prefix = f'/{phase}/'
+        return bool(phase) and name.startswith(prefix) and bool(
+            self._regex.match(name[len(prefix) - 1:])
+        )
+
+    def exclude_regex(self, phase: str, several_phases: bool) -> Optional[str]:
+        """
+        "exclude" of an fmf discover phase for the rules: tmt matches it
+        with re.search() against the name of a test in the phase, which
+        has no phase prefix yet. A rule with the prefix of the phase
+        gives the patterns of the rest of the name, a rule with the
+        prefix of another phase gives none.
+        """
+        patterns = set(self._tokens)
+        if several_phases:
+            for tokens in self._tokens:
+                patterns |= _strip_glob_prefix(tokens, f'/{phase}')
+        if not patterns:
+            return None
+        return f'^(?:{"|".join(sorted(_glob_regex(t) for t in patterns))})$'
 
 
 def parse_os_release(text: str) -> Dict[str, str]:
@@ -263,12 +355,10 @@ def build_tmt_command(
     run_dir: str,
     timeout: Optional[int] = None,
     discover_only: bool = False,
-    test_name_regex: Optional[str] = None,
 ) -> List[str]:
     """
     tmt [--feeling-safe] -c ... run --id DIR -e HOME=/root -e PATH=... --all
-        provision --how local plans --name ^PLAN$ ...
-        [tests [--filter FILTER] [--name REGEX]]
+        provision --how local plans --name ^PLAN$ ... [tests --filter FILTER]
 
     --feeling-safe: tmt >= 1.77 refuses "provision --how local" without
     it, tmt 1.26 from EPEL 8 doesn't know it (ALTS-6).
@@ -295,26 +385,9 @@ def build_tmt_command(
     cmd.append('plans')
     for plan in plans:
         cmd.extend(['--name', plan_name_regex(plan)])
-    if test_filter or test_name_regex:
-        cmd.append('tests')
     if test_filter:
-        cmd.extend(['--filter', test_filter])
-    if test_name_regex:
-        cmd.extend(['--name', test_name_regex])
+        cmd.extend(['tests', '--filter', test_filter])
     return cmd
-
-
-def build_excluded_names_regex(names: Iterable[str]) -> Optional[str]:
-    """
-    Regex for "tmt run tests --name" that selects every test except the
-    named ones. tmt 1.26 (EPEL 8) has no "tests --exclude", so it's a
-    negative lookahead, matched with re.search() against the test name
-    without the discover phase prefix.
-    """
-    names = sorted(set(names))
-    if not names:
-        return None
-    return f'^(?!(?:{"|".join(re.escape(name) for name in names)})$)'
 
 
 def _iter_strings(data: Any) -> Iterable[str]:
@@ -398,31 +471,67 @@ def parse_discovered_tests(text: str) -> List[DiscoveredTest]:
     ]
 
 
-def exclude_skipped_tests(
-    discovered: Dict[str, List[DiscoveredTest]],
-    skipped_tests: Iterable[str],
-) -> Tuple[Dict[str, List[DiscoveredTest]], List[str]]:
+def plan_discover_phases(exported_plan: dict) -> List[dict]:
     """
-    The discovered tests of the plans the skip rules leave out of the
-    run and the names "tmt run tests --name" has to leave out.
+    The discover phases of a plan of "tmt plans export", each with its
+    name: tmt names an unnamed phase default-<index>.
+    """
+    discover = exported_plan.get('discover') or []
+    if isinstance(discover, dict):
+        discover = [discover]
+    return [
+        dict(phase, name=phase.get('name') or f'default-{index}')
+        for index, phase in enumerate(discover)
+        if isinstance(phase, dict)
+    ]
 
-    tmt selects the tests by the name without the discover phase prefix
-    in every phase and plan of the run, so a test with the name of a
-    skipped one in another phase or plan is left out as well.
+
+def result_phase(name: str, phase_names: List[str]) -> Optional[str]:
     """
-    skipped_tests = list(skipped_tests)
-    names = {
-        test.filter_name
-        for tests in discovered.values()
-        for test in tests
-        if is_tmt_test_skipped(test.name, skipped_tests, test.filter_name)
-    }
-    excluded = {}
-    for plan, tests in discovered.items():
-        plan_excluded = [test for test in tests if test.filter_name in names]
-        if plan_excluded:
-            excluded[plan] = plan_excluded
-    return excluded, sorted(names)
+    The discover phase of a test of the results by its /<phase>/ prefix,
+    None in a plan with a single phase: tmt adds no prefix there.
+    """
+    if len(phase_names) < 2:
+        return None
+    return next(
+        (phase for phase in phase_names if name.startswith(f'/{phase}/')),
+        None,
+    )
+
+
+def exclude_from_discover(phases: List[dict], rules: TmtSkipRules) -> List[dict]:
+    """
+    The discover phases of a plan without the tests the rules match:
+    an fmf phase gets an exclude regex, a shell phase loses the tests.
+    tmt applies them in the run that executes the tests, to what that
+    run discovers, phase by phase.
+    """
+    several = len(phases) > 1
+    result = []
+    for phase in phases:
+        phase = dict(phase)
+        name = phase['name']
+        if phase.get('how') == 'fmf':
+            regex = rules.exclude_regex(name, several)
+            if regex:
+                excludes = phase.get('exclude') or []
+                if isinstance(excludes, str):
+                    excludes = [excludes]
+                phase['exclude'] = [*excludes, regex]
+        elif phase.get('how') == 'shell' and isinstance(phase.get('tests'), list):
+            phase['tests'] = [
+                test for test in phase['tests']
+                if not (
+                    isinstance(test, dict)
+                    and isinstance(test.get('name'), str)
+                    and rules.match(
+                        f'/{name}{test["name"]}' if several else test['name'],
+                        name if several else None,
+                    )
+                )
+            ]
+        result.append(phase)
+    return result
 
 
 def read_plan_results(text: str, plan: str) -> List[TmtResult]:

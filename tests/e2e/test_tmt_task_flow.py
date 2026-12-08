@@ -211,6 +211,18 @@ class Flow:
             if call['discover_only'] is discover_only
         ]
 
+    def plan_file(self, tmt_run: dict, plan: str) -> Optional[dict]:
+        """
+        <plan>/main.fmf ALTS has written into the copy of the tests the
+        tmt run has run in, with the skipped tests excluded.
+        """
+        (name,) = self.containers()
+        path = Path(
+            self.state, 'containers', name, 'fs', tmt_run['workdir'].lstrip('/'),
+            plan.lstrip('/'), 'main.fmf',
+        )
+        return yaml.safe_load(path.read_text()) if path.is_file() else None
+
     def containers(self) -> Dict[str, dict]:
         return {
             path.name: json.loads(Path(path, 'config.json').read_text())
@@ -460,17 +472,25 @@ def test_synthetic_plans(
     (container,) = flow.containers().values()
     assert_init_container(container, image)
 
-    # The skipped test is left out of the tmt run itself
+    # The skipped test is left out of the tmt run itself: the discover
+    # phase of its plan excludes it
     (discover,) = flow.tmt_runs(discover_only=True)
     assert discover['test_regexes'] == []
     (tmt_run,) = flow.tmt_runs()
+    assert tmt_run['test_regexes'] == []
+    assert flow.plan_file(tmt_run, '/plans/e2e/gating') == {
+        'discover': [{
+            'how': 'fmf', 'test': ['^/e2e/(pass|fail|skipme)$'], 'name': 'default-0',
+            'exclude': [r'^(?:/e2e/skipme)$'],
+        }],
+        'discover+': [],
+    }
     assert tmt_run['feeling_safe'] is feeling_safe
     assert tmt_run['context']['distro'] == distro
     assert tmt_run['plan_regexes'] == [
         r'^/plans/e2e/gating$',
         r'^/plans/e2e/info$',
     ]
-    assert tmt_run['test_regexes'] == [r'^(?!(?:/e2e/skipme)$)']
     assert tmt_run['executed'] == {
         '/plans/e2e/gating': ['/e2e/pass', '/e2e/fail'],
         '/plans/e2e/info': ['/e2e/pass', '/e2e/warn', '/e2e/skipped-by-tmt'],

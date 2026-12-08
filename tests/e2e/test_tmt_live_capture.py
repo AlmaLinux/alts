@@ -123,12 +123,20 @@ def live_stage_log(scenario: str) -> str:
 
 
 def real_tmt_command(scenario: str) -> List[str]:
+    """
+    The tmt command of the live run as ALTS gives it now: the live run
+    left the skipped tests out with "tests --name REGEX", ALTS excludes
+    them in the discover phases of the plans since.
+    """
     (line,) = [
         line
         for line in live_stage_log(scenario).splitlines()
         if line.startswith('Command: ')
     ]
-    return shlex.split(line[len('Command: ') :])
+    command = shlex.split(line[len('Command: ') :])
+    if command[-3:-1] == ['tests', '--name']:
+        command = command[:-3]
+    return command
 
 
 def tmt_exec_commands(flow: Flow, discover_only: bool = False) -> List[list]:
@@ -198,10 +206,13 @@ def test_live_skipped_tmt_test(flow: Flow):
     payload = component_payload('e2e-plans')
     assert payload['skipped_tests'] == ['tmt_test_/e2e/skipme']
     result = run_live(flow, 'e2e-plans')
-    # The tmt command is the one ALTS ran on the stand: a single run
-    # leaves the test out by name
+    # The tmt command is the one ALTS ran on the stand, the plan
+    # excludes the test
     (command,) = tmt_exec_commands(flow)
     assert command == real_tmt_command('e2e-plans')
+    (tmt_run,) = flow.tmt_runs()
+    (phase,) = flow.plan_file(tmt_run, '/plans/e2e/gating')['discover']
+    assert phase['exclude'] == [r'^(?:/e2e/skipme)$']
     (tmt_run,) = flow.tmt_runs()
     assert tmt_run['executed'] == {
         '/plans/e2e/gating': ['/e2e/pass'],

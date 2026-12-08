@@ -1,3 +1,4 @@
+import fnmatch
 import re
 from typing import List, Optional
 
@@ -6,19 +7,20 @@ import yaml
 
 from alts.worker.tmt import (
     DiscoveredTest,
-    TmtResult,
-    build_distro_context,
-    build_excluded_names_regex,
     TmtDirs,
+    TmtResult,
+    TmtSkipRules,
+    build_distro_context,
     build_tmt_command,
     build_tmt_context,
     count_outcomes,
-    exclude_skipped_tests,
+    exclude_from_discover,
     extract_step_errors,
     find_internal_plans,
-    is_tmt_test_skipped,
     make_result_keys,
     parse_discovered_tests,
+    plan_discover_phases,
+    result_phase,
     parse_os_release,
     parse_step_status,
     read_output_tail,
@@ -82,10 +84,35 @@ TMT_HOME = 'HOME=/root'
     ],
 )
 def test_skip_rule_name_patterns(skipped_tests, selected, excluded):
+    rules = TmtSkipRules(skipped_tests or [])
+    regex = rules.exclude_regex('default-0', several_phases=False)
     for name in selected:
-        assert not is_tmt_test_skipped(name, skipped_tests or [])
+        assert not rules.match(name)
+        assert not regex or not re.search(regex, name)
     for name in excluded:
-        assert is_tmt_test_skipped(name, skipped_tests or [])
+        assert rules.match(name)
+        assert re.search(regex, name)
+
+
+@pytest.mark.parametrize(
+    'pattern',
+    [
+        '/a*b?c', '/x/[!a]', '/x/[]]', '/x/[!]]', '/x/[^a]', '/x/[a-c]*',
+        '/x/[\\]', '/x/[', '/x/a[b', '/x/[&~|]', '*', '/x/**', '/x/*[[]*',
+    ],
+)
+def test_skip_rules_are_fnmatch(pattern: str):
+    """The rules match as fnmatch does, the exclude regex too."""
+    names = [
+        '/x/a', '/x/b', '/x/]', '/x/^', '/x/\\', '/x/[', '/x/a[b', '/x/&',
+        '/x/|', '/x/c-d', '/x/[x', '/aXbYc', '/ab-c', '/x/', '',
+    ]
+    rules = TmtSkipRules([f'tmt_test_{pattern}'])
+    regex = rules.exclude_regex('default-0', several_phases=False)
+    for name in names:
+        expected = fnmatch.fnmatchcase(name, pattern)
+        assert rules.match(name) is expected, name
+        assert bool(re.search(regex, name)) is expected, name
 
 
 @pytest.mark.parametrize(
@@ -208,28 +235,17 @@ def test_build_tmt_command_el8():
     assert not re.search(cmd[-1], '/plans/tier1/internal')
 
 
-def test_build_tmt_command_excluded_names():
-    regex = build_excluded_names_regex(['/Sanity/reboot'])
+def test_build_tmt_command_discover_only():
     cmd = build_tmt_command(
         ['/plans/tier1/public'], {}, test_filter='tier: 1',
-        run_dir='/var/tmp/tmt/run', test_name_regex=regex,
+        run_dir='/var/tmp/tmt/x/discover', discover_only=True,
     )
-    assert cmd[-5:] == ['tests', '--filter', 'tier: 1', '--name', regex]
-    cmd = build_tmt_command(
-        ['/plans/tier1/public'], {}, run_dir='/var/tmp/tmt/run', test_name_regex=regex,
-    )
-    assert cmd[-3:] == ['tests', '--name', regex]
-
-
-def test_build_excluded_names_regex():
-    assert build_excluded_names_regex([]) is None
-    regex = build_excluded_names_regex(['/a.b+c(d)', '/Sanity/x', '/Sanity/x'])
-    # tmt matches it with re.search() against the name without the
-    # discover phase prefix
-    assert not re.search(regex, '/a.b+c(d)')
-    assert not re.search(regex, '/Sanity/x')
-    for name in ('/aXb+c(d)', '/Sanity/x-2', '/Sanity', '/Other/Sanity/x'):
-        assert re.search(regex, name)
+    assert cmd == [
+        'tmt', '--feeling-safe', 'run', '--id', '/var/tmp/tmt/x/discover',
+        '-e', TMT_HOME, '-e', TMT_PATH, 'discover',
+        'plans', '--name', r'^/plans/tier1/public$',
+        'tests', '--filter', 'tier: 1',
+    ]
 
 
 def test_find_internal_plans():
@@ -359,51 +375,101 @@ def test_parse_discovered_tests(phase_key):
         parse_discovered_tests('- name: /a')
 
 
-def test_skip_duplicate_name_in_one_phase_skips_both():
-    """
-    tmt selects tests by the name without the discover phase prefix, in
-    every phase and plan: a test with the name of a skipped one in
-    another phase or plan can't be run without it.
-    """
-    discovered = {
-        '/plans/a': [DiscoveredTest('/one/same', 'one'), DiscoveredTest('/two/same', 'two'),
-                     DiscoveredTest('/two/other', 'two')],
-        '/plans/b': [DiscoveredTest('/same', 'default-0')],
-        '/plans/c': [DiscoveredTest('/other', 'default-0')],
-    }
-    excluded, names = exclude_skipped_tests(discovered, ['tmt_test_/one/same'])
-    assert names == ['/same']
-    assert excluded == {
-        '/plans/a': [DiscoveredTest('/one/same', 'one'), DiscoveredTest('/two/same', 'two')],
-        '/plans/b': [DiscoveredTest('/same', 'default-0')],
-    }
-    assert exclude_skipped_tests(discovered, ['tmt_test_/none']) == ({}, [])
-
-
 @pytest.mark.parametrize(
-    'test, filter_name',
+    'exported, phases',
     [
-        pytest.param(DiscoveredTest('/Sanity/a'), '/Sanity/a', id='no-phase'),
-        # A single discover phase: tmt doesn't add the prefix
+        pytest.param({'name': '/p'}, [], id='no-discover'),
         pytest.param(
-            DiscoveredTest('/Sanity/a', 'default-0'),
-            '/Sanity/a',
+            {'discover': {'how': 'fmf'}},
+            [{'how': 'fmf', 'name': 'default-0'}],
             id='single-phase',
         ),
         pytest.param(
-            DiscoveredTest('/cups-public/Sanity/a', 'cups-public'),
-            '/Sanity/a',
-            id='phase-prefix',
-        ),
-        pytest.param(
-            DiscoveredTest('/cups-publicity/a', 'cups-public'),
-            '/cups-publicity/a',
-            id='not-a-whole-segment',
+            {'discover': [{'how': 'fmf', 'name': 'a'}, {'how': 'shell'}]},
+            [{'how': 'fmf', 'name': 'a'}, {'how': 'shell', 'name': 'default-1'}],
+            id='several-phases',
         ),
     ],
 )
-def test_discovered_test_filter_name(test: DiscoveredTest, filter_name: str):
-    assert test.filter_name == filter_name
+def test_plan_discover_phases(exported, phases):
+    assert plan_discover_phases(exported) == phases
+
+
+def test_result_phase():
+    assert result_phase('/one/x', ['one']) is None
+    assert result_phase('/one/x', ['one', 'one-two']) == 'one'
+    assert result_phase('/one-two/x', ['one', 'one-two']) == 'one-two'
+    assert result_phase('/three/x', ['one', 'two']) is None
+
+
+def excluded_tests(phases, skipped_tests, tests):
+    """
+    Which of the tests {phase: [name without the prefix]} tmt leaves out
+    with the discover of exclude_from_discover(), as /<phase>/<name> in
+    a plan with several phases.
+    """
+    discover = exclude_from_discover(plan_discover_phases({'discover': phases}),
+                                     TmtSkipRules(skipped_tests))
+    several = len(discover) > 1
+    result = []
+    for phase in discover:
+        for name in tests.get(phase['name'], []):
+            if phase['how'] == 'shell':
+                left_out = name not in [test['name'] for test in phase['tests']]
+            else:
+                left_out = any(re.search(regex, name) for regex in phase.get('exclude', []))
+            if left_out:
+                result.append(f'/{phase["name"]}{name}' if several else name)
+    return result
+
+
+def test_rule_with_phase_prefix_stays_in_its_phase():
+    """
+    The same name in two phases: a rule with the prefix of one phase
+    leaves out the test of that phase only, a rule without the prefix
+    both.
+    """
+    phases = [{'name': 'one', 'how': 'fmf'}, {'name': 'two', 'how': 'fmf'}]
+    tests = {'one': ['/same', '/other'], 'two': ['/same']}
+    assert excluded_tests(phases, ['tmt_test_/one/same'], tests) == ['/one/same']
+    assert excluded_tests(phases, ['tmt_test_/same'], tests) == ['/one/same', '/two/same']
+    assert excluded_tests(phases, ['tmt_test_/*/same'], tests) == ['/one/same', '/two/same']
+    assert excluded_tests(phases, ['tmt_test_/o*r'], tests) == ['/one/other']
+
+
+def test_single_phase_plan_keeps_the_full_name():
+    """
+    tmt adds no prefix in a plan with one discover phase, even if the
+    names of its tests start with the name of the phase.
+    """
+    phases = [{'name': 'tests', 'how': 'fmf'}]
+    tests = {'tests': ['/tests/smoke', '/smoke']}
+    assert excluded_tests(phases, ['tmt_test_/tests/smoke'], tests) == ['/tests/smoke']
+    assert excluded_tests(phases, ['tmt_test_/smoke'], tests) == ['/smoke']
+
+
+def test_exclude_from_discover_phases():
+    """
+    An fmf phase keeps its exclude and gets one regex more, a shell
+    phase loses the tests, other phases stay as they are.
+    """
+    phases = plan_discover_phases({'discover': [
+        {'name': 'f', 'how': 'fmf', 'exclude': '^/old$'},
+        {'name': 's', 'how': 'shell', 'tests': [
+            {'name': '/x', 'test': 'true'}, {'name': '/y', 'test': 'true'},
+        ]},
+        {'name': 'o', 'how': 'other'},
+    ]})
+    discover = exclude_from_discover(phases, TmtSkipRules(['tmt_test_/s/x', 'tmt_test_/f/z']))
+    assert discover == [
+        {'name': 'f', 'how': 'fmf', 'exclude': [
+            '^/old$', r'^(?:/f/z|/s/x|/z)$',
+        ]},
+        {'name': 's', 'how': 'shell', 'tests': [{'name': '/y', 'test': 'true'}]},
+        {'name': 'o', 'how': 'other'},
+    ]
+    assert phases[0]['exclude'] == '^/old$'
+    assert exclude_from_discover(phases, TmtSkipRules([])) == phases
 
 
 # cups: the tier1 plan has two discover phases
@@ -470,25 +536,22 @@ def test_skip_rules_with_phase_prefix(
 ):
     """
     A skip rule matches a test of a plan with several discover phases by
-    the name of the results (/<phase>/<name>) and by the name without
-    the prefix, which "tmt run tests --name" matches: the test is left
-    out of the run in both cases.
+    the name of the results (/<phase>/<name>) or by the name without
+    the prefix: the test is left out of its phase in both cases, the
+    tests of the other phase stay.
     """
     state = yaml.safe_dump([
         {'name': test.name, 'discover-phase': test.phase}
         for test in CUPS_DISCOVERED
     ])
-    discovered = {'/plans/all/public': parse_discovered_tests(state)}
-    matches, names = exclude_skipped_tests(discovered, skipped_tests)
-    assert [
-        test.name for test in matches.get('/plans/all/public', [])
-    ] == excluded
-    regex = build_excluded_names_regex(names)
-    run = [
-        test.name for test in CUPS_DISCOVERED
-        if not regex or re.search(regex, test.filter_name)
-    ]
-    assert run == [test.name for test in CUPS_DISCOVERED if test.name not in excluded]
+    discovered = parse_discovered_tests(state)
+    rules = TmtSkipRules(skipped_tests)
+    assert [test.name for test in discovered if rules.match(test.name, test.phase)] == excluded
+    tests = {}
+    for test in discovered:
+        tests.setdefault(test.phase, []).append(test.name[len(test.phase) + 1:])
+    phases = [{'name': 'cups-public', 'how': 'fmf'}, {'name': 'cups-filters-public', 'how': 'fmf'}]
+    assert sorted(excluded_tests(phases, skipped_tests, tests)) == sorted(excluded)
 
 
 def test_make_result_keys():
