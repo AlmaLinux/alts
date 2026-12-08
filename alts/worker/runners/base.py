@@ -98,6 +98,7 @@ from alts.worker.tmt import (
     plan_had_no_tests,
     result_phase,
     read_discovered_tests,
+    write_plan_discover,
     read_output_tail,
     read_plan_results,
     tmt_exit_matches_results,
@@ -1702,8 +1703,11 @@ class BaseRunner(object):
         context_args: List[str],
         plans: List[str],
         log: List[str],
-    ) -> Dict[str, dict]:
-        """"tmt plans export" of the plans by name, {} if it fails."""
+    ) -> Tuple[Dict[str, dict], Dict[str, dict]]:
+        """
+        "tmt plans export" of the plans by name, {} if it fails: as
+        PyYAML reads it and verbatim (parse_exported_plans).
+        """
         exit_code, stdout, stderr = self.exec_command(
             'tmt',
             *context_args,
@@ -1716,16 +1720,19 @@ class BaseRunner(object):
         )
         if exit_code != 0:
             log.append(f'"tmt plans export" has failed:\n{stderr}')
-            return {}
+            return {}, {}
         try:
-            return {
-                plan['name']: plan
-                for plan in parse_exported_plans(stdout)
-                if isinstance(plan.get('name'), str)
-            }
+            return tuple(
+                {
+                    plan['name']: plan
+                    for plan in parse_exported_plans(stdout, verbatim=verbatim)
+                    if isinstance(plan.get('name'), str)
+                }
+                for verbatim in (False, True)
+            )
         except Exception as e:
             log.append(f'Cannot parse "tmt plans export": {e}')
-            return {}
+            return {}, {}
 
     def _exclude_tmt_tests_in_plans(
         self,
@@ -1747,10 +1754,17 @@ class BaseRunner(object):
         apply once more. The tmt run that executes the tests applies them
         to the tests it discovers itself, phase by phase.
 
+        exported is the verbatim export (parse_exported_plans): the
+        phases are written back as tmt has written them, the other keys
+        of an existing main.fmf stay as they are (write_plan_discover).
+        PyYAML reads YAML 1.1, tmt YAML 1.2: what PyYAML would write back
+        isn't always what tmt has read ("yes" becomes true).
+
         tmt applies the adjust rules of the plan on top again: a rule
         that changes discover under the context of the run would apply
-        twice. "tmt plans export" has to give the plan as before, only
-        with the new discover, or its file is put back.
+        twice. "tmt plans export" has to give the plan as before, value
+        by value as text, only with the new discover, or its file is put
+        back.
 
         Returns {plan: why} for the plans left as they are.
         """
@@ -1771,18 +1785,15 @@ class BaseRunner(object):
             relative = Path(plan.lstrip('/'), 'main.fmf')
             original = Path(repo_path, relative)
             try:
-                node = yaml.safe_load(original.read_text()) if original.is_file() else {}
+                text = write_plan_discover(
+                    original.read_text() if original.is_file() else '', discover,
+                )
             except (OSError, ValueError, yaml.YAMLError) as exc:
-                unchanged[plan] = f'Cannot read {relative}: {exc}'
+                unchanged[plan] = f'Cannot write the skip rules into {relative}: {exc}'
                 continue
-            if not isinstance(node, dict):
-                unchanged[plan] = f'{relative} is not a mapping'
-                continue
-            node = dict(node, discover=discover)
-            node['discover+'] = []
             local = Path(self._work_dir, 'tmt_plans', relative)
             local.parent.mkdir(parents=True, exist_ok=True)
-            local.write_text(yaml.safe_dump(node, sort_keys=False))
+            local.write_text(text)
             remote = f'{remote_src}/{relative}'
             self.exec_command('mkdir', '-p', f'{remote_src}/{relative.parent}')
             exit_code, _, stderr = self.copy_to_env(str(local), remote)
@@ -1802,15 +1813,19 @@ class BaseRunner(object):
             }
             return dict(data, discover=plan_discover_phases(data))
 
-        changed = self._export_tmt_plans(remote_src, context_args, list(written), log)
+        _, changed = self._export_tmt_plans(remote_src, context_args, list(written), log)
         for plan, (discover, original, remote) in written.items():
             expected = normalized(dict(exported[plan], discover=discover))
-            if plan in changed and normalized(changed[plan]) == expected:
+            got = normalized(changed[plan]) if plan in changed else {}
+            if got == expected:
                 log.append(f'Skip rules of {plan}: {Path(plan.lstrip("/"), "main.fmf")}')
                 continue
+            different = sorted(
+                str(key) for key in {*expected, *got} if expected.get(key) != got.get(key)
+            )
             unchanged[plan] = (
-                'tmt gives another plan with the excluded tests: '
-                f'{changed.get(plan, {}).get("discover")}'
+                'tmt gives another plan with the excluded tests '
+                f'(different: {", ".join(different)}): {got.get("discover")}'
             )
             if original:
                 self.copy_to_env(str(original), remote)
@@ -1989,7 +2004,7 @@ class BaseRunner(object):
                 + ', '.join(ignored_keys)
             )
 
-        exported = self._export_tmt_plans(
+        exported, exported_verbatim = self._export_tmt_plans(
             remote_src,
             context_args,
             tmt_config.plans,
@@ -2055,7 +2070,7 @@ class BaseRunner(object):
                     if rules.match(test.name, test.phase if several else None)
                 ]
             unchanged = self._exclude_tmt_tests_in_plans(
-                repo_path, remote_src, plans, exported, rules, context_args, log,
+                repo_path, remote_src, plans, exported_verbatim, rules, context_args, log,
             )
             for plan, reason in unchanged.items():
                 if excluded.get(plan):

@@ -19,12 +19,14 @@ from alts.worker.tmt import (
     find_internal_plans,
     make_result_keys,
     parse_discovered_tests,
+    parse_exported_plans,
     plan_discover_phases,
     result_phase,
     parse_os_release,
     parse_step_status,
     read_output_tail,
     read_plan_results,
+    write_plan_discover,
 )
 
 TMT_PATH = 'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'
@@ -446,6 +448,97 @@ def test_single_phase_plan_keeps_the_full_name():
     tests = {'tests': ['/tests/smoke', '/smoke']}
     assert excluded_tests(phases, ['tmt_test_/tests/smoke'], tests) == ['/tests/smoke']
     assert excluded_tests(phases, ['tmt_test_/smoke'], tests) == ['/smoke']
+
+
+EXPORTED_PLAN = """
+- name: /plans/flags
+  environment:
+    FLAG: yes
+    MODE: 0755
+    QUOTED: 'no'
+  discover:
+    how: fmf
+    filter: 'tier: 1'
+    test:
+    - on
+    dist-git-source: true
+"""
+
+
+def test_parse_exported_plans_verbatim():
+    """
+    Verbatim, every plain scalar is the text tmt has written (YAML 1.2
+    reads "yes" as a string, PyYAML as true).
+    """
+    (plan,) = parse_exported_plans(EXPORTED_PLAN)
+    assert plan['environment'] == {'FLAG': True, 'MODE': 493, 'QUOTED': 'no'}
+    (plan,) = parse_exported_plans(EXPORTED_PLAN, verbatim=True)
+    assert plan['environment'] == {'FLAG': 'yes', 'MODE': '0755', 'QUOTED': 'no'}
+    assert plan['discover']['dist-git-source'] == 'true'
+
+
+def test_write_plan_discover():
+    """
+    The discover keys of main.fmf give way to the phases, written back
+    as tmt has written them; the other lines stay as they are.
+    """
+    (plan,) = parse_exported_plans(EXPORTED_PLAN, verbatim=True)
+    discover = [dict(plan['discover'], name='default-0', exclude=['^(?:/yes)$'])]
+    text = write_plan_discover(
+        'summary: flags\n'
+        'environment:\n'
+        '  FLAG: yes\n'
+        'discover:\n'
+        '  how: fmf\n'
+        'discover+<:\n'
+        '  - how: shell\n'
+        'execute:\n'
+        '  how: tmt\n'
+        'discover-: {}',
+        discover,
+    )
+    assert text == (
+        'summary: flags\n'
+        'environment:\n'
+        '  FLAG: yes\n'
+        'execute:\n'
+        '  how: tmt\n'
+        'discover:\n'
+        '- how: fmf\n'
+        "  filter: 'tier: 1'\n"
+        '  test:\n'
+        '  - on\n'
+        '  dist-git-source: true\n'
+        '  name: default-0\n'
+        '  exclude:\n'
+        "  - '^(?:/yes)$'\n"
+        'discover+: []\n'
+    )
+    assert yaml.safe_load(text)['discover'] == [
+        dict(discover[0], test=[True], **{'dist-git-source': True}),
+    ]
+
+
+@pytest.mark.parametrize('text', ['', '# nothing here\n', '---\n# nothing\n', '# no newline'])
+def test_write_plan_discover_empty_node(text: str):
+    discover = [{'how': 'fmf', 'name': 'default-0', 'exclude': ['^(?:/a)$']}]
+    written = write_plan_discover(text, discover)
+    assert written.startswith(text)
+    assert yaml.safe_load(written) == {'discover': discover, 'discover+': []}
+
+
+@pytest.mark.parametrize('text', ['- a\n', '{a: 1}\n', '  a: 1\n  b: 2\n', 'a\n'])
+def test_write_plan_discover_needs_a_block_mapping(text: str):
+    with pytest.raises(ValueError):
+        write_plan_discover(text, [{'how': 'fmf'}])
+
+
+@pytest.mark.parametrize('value', ['yes', 'No', 'ON', 'null', '1', '0755', '1:30', '1e3', '', 'a: b', '~'])
+def test_written_strings_stay_strings(value: str):
+    """Not a plain scalar: the string reads as a string in YAML 1.1 and 1.2."""
+    text = write_plan_discover('', [{'how': 'fmf', 'test': [value]}])
+    assert f"- '{value}'" in text
+    assert yaml.safe_load(text)['discover'][0]['test'] == [value]
 
 
 def test_exclude_from_discover_phases():

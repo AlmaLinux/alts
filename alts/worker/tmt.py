@@ -34,6 +34,7 @@ __all__ = [
     'parse_os_release',
     'parse_step_status',
     'read_output_tail',
+    'write_plan_discover',
 ]
 
 # Result section of the single tmt tests, like 'third_party' for the
@@ -437,8 +438,102 @@ def find_internal_plans(
     return result
 
 
-def _load_yaml_list(text: str) -> List[dict]:
-    data = yaml.safe_load(text) if text else None
+class _Plain(str):
+    """
+    A plain (unquoted) scalar of YAML as it is written. PyYAML reads YAML
+    1.1, fmf and tmt read YAML 1.2: "yes", "on", "0755", "1:30" or
+    "1_000" are true, 493, 90 and 1000 for one, strings or other numbers
+    for the other.
+    """
+
+
+class _VerbatimLoader(yaml.SafeLoader):
+    """
+    Reads every plain scalar as _Plain, the text written: nothing is
+    converted, so it can be written back as it was and compared as text.
+    """
+
+    yaml_implicit_resolvers: dict = {}
+
+    def construct_verbatim_str(self, node):
+        value = self.construct_scalar(node)
+        return _Plain(value) if node.style is None else value
+
+
+_VerbatimLoader.add_constructor('tag:yaml.org,2002:str', _VerbatimLoader.construct_verbatim_str)
+
+# Strings that read as strings as plain scalars of YAML 1.1 and 1.2
+_PLAIN_SAFE_RE = re.compile(r'[A-Za-z_][A-Za-z0-9_+-]*')
+_PLAIN_KEYWORDS = frozenset((
+    'y', 'n', 'yes', 'no', 'on', 'off', 'true', 'false', 'null',
+))
+
+
+class _VerbatimDumper(yaml.SafeDumper):
+    """
+    Writes a _Plain back as the plain scalar it was and quotes any other
+    string unless both YAML 1.1 and 1.2 read it as a string.
+    """
+
+    yaml_implicit_resolvers: dict = {}
+
+    def represent_plain(self, data):
+        return self.represent_scalar('tag:yaml.org,2002:str', str(data))
+
+    def represent_text(self, data):
+        plain = _PLAIN_SAFE_RE.fullmatch(data) and data.lower() not in _PLAIN_KEYWORDS
+        return self.represent_scalar('tag:yaml.org,2002:str', data, style=None if plain else "'")
+
+
+_VerbatimDumper.add_representer(_Plain, _VerbatimDumper.represent_plain)
+_VerbatimDumper.add_representer(str, _VerbatimDumper.represent_text)
+
+# discover and the keys of fmf that change it: discover+, discover-,
+# discover+<, discover~ ...
+_DISCOVER_KEY_RE = re.compile(r'discover[+\-<~]*')
+
+
+def write_plan_discover(text: str, discover: List[dict]) -> str:
+    """
+    The text of <plan>/main.fmf with the discover phases (read by
+    parse_exported_plans(verbatim=True)) in place of the discover keys
+    it has and "discover+: []": the other keys of the file stay as they
+    are written, line by line. A file with only comments or nothing in
+    it is an empty node for fmf.
+
+    Raises ValueError if the file isn't a block mapping at the top
+    level.
+    """
+    lines = text.splitlines(keepends=True)
+    node = yaml.compose(text, Loader=yaml.SafeLoader)
+    # "---" alone: an empty document
+    if isinstance(node, yaml.ScalarNode) and node.tag == 'tag:yaml.org,2002:null' and not node.value:
+        node = None
+    if node is not None:
+        if not isinstance(node, yaml.MappingNode) or node.flow_style or any(
+            key.start_mark.column for key, _ in node.value
+        ):
+            raise ValueError('it is not a block mapping')
+        starts = [key.start_mark.line for key, _ in node.value] + [len(lines)]
+        dropped = set()
+        for index, (key, _) in enumerate(node.value):
+            if isinstance(key, yaml.ScalarNode) and _DISCOVER_KEY_RE.fullmatch(key.value):
+                dropped.update(range(starts[index], starts[index + 1]))
+        lines = [line for number, line in enumerate(lines) if number not in dropped]
+    kept = ''.join(lines)
+    if kept and not kept.endswith('\n'):
+        kept += '\n'
+    return kept + yaml.dump(
+        {'discover': discover, 'discover+': []},
+        Dumper=_VerbatimDumper,
+        sort_keys=False,
+        allow_unicode=True,
+        width=1 << 30,
+    )
+
+
+def _load_yaml_list(text: str, loader=yaml.SafeLoader) -> List[dict]:
+    data = yaml.load(text, Loader=loader) if text else None
     if not data:
         return []
     if isinstance(data, dict):
@@ -446,8 +541,12 @@ def _load_yaml_list(text: str) -> List[dict]:
     return [item for item in data if isinstance(item, dict)]
 
 
-def parse_exported_plans(text: str) -> List[dict]:
-    return _load_yaml_list(text)
+def parse_exported_plans(text: str, verbatim: bool = False) -> List[dict]:
+    """
+    The plans of "tmt plans export". verbatim: every plain scalar is
+    the text tmt has written (_Plain), not the value PyYAML reads.
+    """
+    return _load_yaml_list(text, _VerbatimLoader if verbatim else yaml.SafeLoader)
 
 
 def read_discovered_tests(text: str) -> List[dict]:
