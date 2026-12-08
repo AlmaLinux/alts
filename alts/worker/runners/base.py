@@ -1794,6 +1794,12 @@ class BaseRunner(object):
             return unchanged
 
         def normalized(data: dict) -> dict:
+            # Where the data come from: tmt >= 1.77 lists the files of the
+            # node, <plan>/main.fmf too
+            data = {
+                key: value for key, value in data.items()
+                if key not in ('sources', 'web-link')
+            }
             return dict(data, discover=plan_discover_phases(data))
 
         changed = self._export_tmt_plans(remote_src, context_args, list(written), log)

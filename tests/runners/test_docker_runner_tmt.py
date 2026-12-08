@@ -584,9 +584,14 @@ class FakeDockerRunner(DockerRunner):
         if args[0] == 'tmt' and 'export' in args:
             plan_file = self.plan_files.get('/plans/tier1/public')
             discover = self.exported_discover
+            # tmt >= 1.77 lists the files of the plan node
+            sources = [f'/var/tmp/tmt-tests/{TOKEN}/chrony/plans/tier1.fmf']
             if plan_file:
                 discover = plan_file['discover'] + [self.adjust_phase] * bool(self.adjust_phase)
-            return 0, yaml.safe_dump([{'name': '/plans/tier1/public', 'discover': discover}]), ''
+                sources.append(f'/var/tmp/tmt-tests/{TOKEN}/chrony/plans/tier1/public/main.fmf')
+            return 0, yaml.safe_dump([{
+                'name': '/plans/tier1/public', 'discover': discover, 'sources': sources,
+            }]), ''
         if args[:2] == ['rm', '-f'] and args[2].endswith('/main.fmf'):
             self.plan_files.pop(self._plan_of(args[2]))
             return 0, '', ''
