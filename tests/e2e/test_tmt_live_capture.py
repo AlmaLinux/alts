@@ -13,6 +13,7 @@ post the very same result. See tests/fixtures/tmt/live/README.md.
 import gzip
 import json
 import os
+import re
 import shlex
 import uuid
 from pathlib import Path
@@ -131,12 +132,20 @@ def real_tmt_command(scenario: str) -> List[str]:
 
 
 def tmt_exec_commands(flow: Flow, discover_only: bool = False) -> List[list]:
+    """
+    The tmt runs ALTS has started, with --id of the live run: ALTS
+    gives every stage run new directories since (TmtDirs).
+    """
     commands = []
     for call in flow.calls('docker'):
         args = call['args']
         if args[0] != 'exec' or 'tmt' not in args or 'run' not in args:
             continue
         command = args[args.index('timeout') :] if 'timeout' in args else []
+        if '--id' in command:
+            run_id = command.index('--id') + 1
+            assert re.fullmatch(r'/var/tmp/tmt/[0-9a-f]{12}/(run|discover)', command[run_id])
+            command[run_id] = f'/var/tmp/tmt/{command[run_id].rsplit("/", 1)[1]}'
         if ('--all' in args) is not discover_only:
             commands.append(command)
     return commands

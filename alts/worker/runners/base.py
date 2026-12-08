@@ -73,12 +73,10 @@ from alts.worker.executors.command import CommandExecutor
 from alts.worker.executors.shell import ShellExecutor
 from alts.worker.tmt import (
     TEST_ARTIFACTS_DIR,
-    TMT_DISCOVER_DIR,
-    TMT_RUN_DIR,
     TMT_SECTION_NAME,
     TMT_STAGE_NAME,
-    TMT_TESTS_DIR,
     DiscoveredTest,
+    TmtDirs,
     TmtResult,
     build_excluded_names_regex,
     build_tmt_command,
@@ -1727,13 +1725,14 @@ class BaseRunner(object):
 
     def _read_tmt_discovery(
         self,
+        run_dir: str,
         plans: List[str],
     ) -> Tuple[Dict[str, str], Dict[str, List[DiscoveredTest]]]:
-        """The tests "tmt run discover" has found in TMT_DISCOVER_DIR."""
+        """The tests "tmt run discover" has found in run_dir."""
         errors = {}
         discovered = {}
         for plan in plans:
-            path = f'{TMT_DISCOVER_DIR}{plan}/discover'
+            path = f'{run_dir}{plan}/discover'
             try:
                 code, status, _ = self.exec_command('cat', f'{path}/step.yaml')
                 if code or parse_step_status(status) != 'done':
@@ -1861,8 +1860,9 @@ class BaseRunner(object):
         )
         if not repo_path:
             return fail_before_run(error)
-        remote_src = f'{TMT_TESTS_DIR}/{repo_path.name}'
-        self.exec_command('mkdir', '-p', TMT_TESTS_DIR)
+        dirs = TmtDirs.new()
+        remote_src = f'{dirs.tests}/{repo_path.name}'
+        self.exec_command('mkdir', '-p', dirs.tests)
         exit_code, _, stderr = self.copy_to_env(str(repo_path), remote_src)
         if exit_code != 0:
             return fail_before_run(f'Cannot copy the tests into the environment:\n{stderr}')
@@ -1929,12 +1929,12 @@ class BaseRunner(object):
             discover_code, discover_out, discover_err = self.exec_command(
                 *build_tmt_command(
                     plans, context, discover_only=True,
-                    run_dir=TMT_DISCOVER_DIR, **command_options,
+                    run_dir=dirs.discover, **command_options,
                 ),
                 workdir=remote_src,
                 timeout=CONFIG.tmt_exec_timeout + 300,
             )
-            filter_errors, discovered = self._read_tmt_discovery(plans)
+            filter_errors, discovered = self._read_tmt_discovery(dirs.discover, plans)
             if discover_code or filter_errors:
                 report['tmt_exit_code'] = discover_code
                 for plan, error in filter_errors.items():
@@ -1961,7 +1961,8 @@ class BaseRunner(object):
                 log.extend(f'  {key}' for key in self._skipped_tmt_tests)
 
         cmd = build_tmt_command(
-            plans, context, test_name_regex=test_name_regex, **command_options,
+            plans, context, run_dir=dirs.run, test_name_regex=test_name_regex,
+            **command_options,
         )
         log.append(f'Command: {" ".join(shlex.quote(arg) for arg in cmd)}')
         self._logger.info('Running tmt tests on %s', self.env_name)
@@ -1984,8 +1985,10 @@ class BaseRunner(object):
                 'probably a test rebooted it'
             )
 
-        local_run_dir = Path(self._work_dir, 'tmt_run')
-        exit_code, _, stderr = self.copy_from_env(TMT_RUN_DIR, str(local_run_dir))
+        # A new directory too: docker cp puts the run into an existing one
+        local_run_dir = Path(self._work_dir, 'tmt_run', dirs.token)
+        local_run_dir.parent.mkdir(parents=True, exist_ok=True)
+        exit_code, _, stderr = self.copy_from_env(dirs.run, str(local_run_dir))
         log.extend(['', 'tmt output:', tmt_stdout, tmt_stderr])
         if exit_code:
             return 1, '\n'.join(log), f'Cannot copy the tmt run directory: {stderr}'

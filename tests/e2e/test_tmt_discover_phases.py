@@ -91,7 +91,7 @@ def test_skipped_reboot_test_is_not_run(
     assert discover['plan_regexes'] == [r'^/plans/tier2\-tier3/public$']
     fs = Path(flow.state, 'containers', next(iter(flow.containers())), 'fs')
     tests_yaml = (
-        fs / 'var/tmp/tmt/discover' / PLAN.lstrip('/') / 'discover' / 'tests.yaml'
+        fs / discover['run_id'].lstrip('/') / PLAN.lstrip('/') / 'discover' / 'tests.yaml'
     ).read_text()
     assert f'{phase_key}: cups-public' in tests_yaml
     assert REBOOT_TEST in [test['name'] for test in yaml.safe_load(tests_yaml)]
@@ -105,7 +105,7 @@ def test_skipped_reboot_test_is_not_run(
     ]
     assert tmt_run['executed'] == {PLAN: OTHER_TESTS}
     run_tests = yaml.safe_load(
-        (fs / 'var/tmp/tmt/run' / PLAN.lstrip('/') / 'discover' / 'tests.yaml').read_text(),
+        (fs / tmt_run['run_id'].lstrip('/') / PLAN.lstrip('/') / 'discover' / 'tests.yaml').read_text(),
     )
     assert [test['name'] for test in run_tests] == OTHER_TESTS
 

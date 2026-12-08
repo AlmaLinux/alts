@@ -7,6 +7,7 @@ The stage itself is BaseRunner.run_tmt_tests().
 
 import fnmatch
 import re
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
@@ -18,6 +19,7 @@ __all__ = [
     'TMT_STAGE_NAME',
     'TMT_TEST_PREFIX',
     'DiscoveredTest',
+    'TmtDirs',
     'TmtResult',
     'build_tmt_command',
     'build_tmt_context',
@@ -48,11 +50,9 @@ TMT_HOME = '/root'
 # Set by ALTS for every test, "-e KEY=VALUE" of "tmt run" (tmt 1.26 and
 # newer); the environment of the payload can't override them
 TMT_ENVIRONMENT = {'HOME': TMT_HOME, 'PATH': TMT_PATH}
-# tmt work directory like in CentOS CI: the test user can't read
+# tmt work directories like in CentOS CI: the test user can't read
 # the test files in the home directory of root
-TMT_RUN_DIR = '/var/tmp/tmt/run'
-# Discovery of the tests the skip rules leave out of the run
-TMT_DISCOVER_DIR = '/var/tmp/tmt/discover'
+TMT_WORK_DIR = '/var/tmp/tmt'
 TMT_TESTS_DIR = '/var/tmp/tmt-tests'
 # Where CentOS CI puts the RPMs of the build, tests look for them there
 TEST_ARTIFACTS_DIR = '/var/share/test-artifacts'
@@ -97,6 +97,39 @@ class TmtResult:
     @property
     def skipped(self) -> bool:
         return self.result in SKIP_OUTCOMES
+
+
+@dataclass(frozen=True)
+class TmtDirs:
+    """
+    Directories of one run of the tmt stage in the environment, new for
+    every run: tmt doesn't repeat the steps a run directory has done
+    and reports its old results again, "docker cp" puts the tests into
+    an existing directory instead of replacing it. A stage run again in
+    the same environment (a retry, an environment kept for debugging)
+    or another one beside it doesn't see them.
+    """
+
+    token: str
+
+    @classmethod
+    def new(cls) -> 'TmtDirs':
+        return cls(uuid.uuid4().hex[:12])
+
+    @property
+    def tests(self) -> str:
+        """Where the copy of the tests repository goes."""
+        return f'{TMT_TESTS_DIR}/{self.token}'
+
+    @property
+    def run(self) -> str:
+        """--id of the tmt run that executes the tests."""
+        return f'{TMT_WORK_DIR}/{self.token}/run'
+
+    @property
+    def discover(self) -> str:
+        """--id of the discovery of the tests the skip rules leave out."""
+        return f'{TMT_WORK_DIR}/{self.token}/discover'
 
 
 @dataclass(frozen=True)
@@ -226,7 +259,8 @@ def build_tmt_command(
     environment: Optional[Dict[str, str]] = None,
     test_filter: Optional[str] = None,
     feeling_safe: bool = True,
-    run_dir: str = TMT_RUN_DIR,
+    *,
+    run_dir: str,
     timeout: Optional[int] = None,
     discover_only: bool = False,
     test_name_regex: Optional[str] = None,

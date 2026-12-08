@@ -271,14 +271,18 @@ def test_grep_component_task(flow: Flow):
     variables = flow.provision_variables()
     assert "'tmt_is_needed': True" in variables
     assert "'pytest_is_needed': False" in variables
-    assert '/var/tmp/tmt-tests/grep' in [
+    # A new directory of the tests and of the tmt run for every stage run
+    (tests_copy,) = [
         call['args'][2].split(':', 1)[1] for call in flow.calls('docker')
         if call['args'][0] == 'cp' and ':' in call['args'][2]
     ]
+    token = tests_copy.split('/')[-2]
+    assert tests_copy == f'/var/tmp/tmt-tests/{token}/grep'
 
     # tmt command: plans of the payload, its context, --feeling-safe
     (tmt_run,) = flow.tmt_runs()
-    assert tmt_run['workdir'] == '/var/tmp/tmt-tests/grep'
+    assert tmt_run['workdir'] == tests_copy
+    assert tmt_run['run_id'] == f'/var/tmp/tmt/{token}/run'
     assert tmt_run['feeling_safe'] is True
     assert tmt_run['context'] == {
         'distro': 'almalinux-9.9,centos-stream-9,rhel-9.9',

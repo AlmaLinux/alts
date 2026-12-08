@@ -15,6 +15,8 @@ from alts.worker.runners import base as base_runner
 from alts.worker.runners import docker as docker_runner
 
 COMMIT = 'a' * 40
+# TmtDirs of the stage runs of the fake runner
+TOKEN = '0123456789ab'
 PACKAGE_TESTS = {
     'url': 'https://git.almalinux.org/tests/chrony.git',
     'commit': COMMIT,
@@ -639,6 +641,7 @@ def make_fake_runner(
         return repo, ''
 
     monkeypatch.setattr(base_runner, 'fetch_git_commit', fetch_git_commit)
+    monkeypatch.setattr(base_runner.TmtDirs, 'new', classmethod(lambda cls: cls(TOKEN)))
     runner = FakeDockerRunner(
         'task_id',
         task_is_aborted,
@@ -674,9 +677,9 @@ def get_selected_tests(runner: FakeDockerRunner, names: List[str]) -> List[str]:
         if 'tmt' in cmd and 'discover' in cmd and 'provision' not in cmd
     ]
     assert len(discover) == 1
-    assert discover[0][discover[0].index('--id') + 1] == '/var/tmp/tmt/discover'
+    assert discover[0][discover[0].index('--id') + 1] == f'/var/tmp/tmt/{TOKEN}/discover'
     cmd = get_tmt_command(runner)
-    assert cmd[cmd.index('--id') + 1] == '/var/tmp/tmt/run'
+    assert cmd[cmd.index('--id') + 1] == f'/var/tmp/tmt/{TOKEN}/run'
     assert runner.filtered == {}
     tests = cmd[cmd.index('tests'):]
     assert tests[:2] == ['tests', '--name'] and len(tests) == 3
@@ -708,7 +711,7 @@ class TestRunTmtTests:
             )
         assert runner.copied_to_env == [
             (str(Path(tmp_path, 'tmt_tests', 'chrony')),
-             '/var/tmp/tmt-tests/chrony'),
+             f'/var/tmp/tmt-tests/{TOKEN}/chrony'),
         ]
         enable = ('dnf', 'module', 'enable', '-y', 'chrony:stable:121')
         download = ('dnf', 'download', '--repo=build-br', '--arch=x86_64',

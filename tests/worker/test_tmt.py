@@ -9,6 +9,7 @@ from alts.worker.tmt import (
     TmtResult,
     build_distro_context,
     build_excluded_names_regex,
+    TmtDirs,
     build_tmt_command,
     build_tmt_context,
     count_outcomes,
@@ -146,6 +147,15 @@ def test_build_tmt_context():
     assert ignored == ['distro']
 
 
+def test_tmt_dirs():
+    first, second = TmtDirs.new(), TmtDirs.new()
+    assert first != second
+    dirs = TmtDirs('0123456789ab')
+    assert dirs.tests == '/var/tmp/tmt-tests/0123456789ab'
+    assert dirs.run == '/var/tmp/tmt/0123456789ab/run'
+    assert dirs.discover == '/var/tmp/tmt/0123456789ab/discover'
+
+
 def test_build_tmt_command():
     cmd = build_tmt_command(
         ['/plans/tier1/public', '/plans/others/public'],
@@ -155,6 +165,7 @@ def test_build_tmt_command():
         },
         test_filter='tier: 1',
         feeling_safe=True,
+        run_dir='/var/tmp/tmt/run',
         timeout=5400,
     )
     assert cmd == [
@@ -180,6 +191,7 @@ def test_build_tmt_command_el8():
         ['/plans/tier1/public'],
         {'distro': 'almalinux-8.10,centos-stream-8,rhel-8.10'},
         feeling_safe=False,
+        run_dir='/var/tmp/tmt/run',
     )
     assert cmd == [
         'tmt',
@@ -200,10 +212,12 @@ def test_build_tmt_command_excluded_names():
     regex = build_excluded_names_regex(['/Sanity/reboot'])
     cmd = build_tmt_command(
         ['/plans/tier1/public'], {}, test_filter='tier: 1',
-        test_name_regex=regex,
+        run_dir='/var/tmp/tmt/run', test_name_regex=regex,
     )
     assert cmd[-5:] == ['tests', '--filter', 'tier: 1', '--name', regex]
-    cmd = build_tmt_command(['/plans/tier1/public'], {}, test_name_regex=regex)
+    cmd = build_tmt_command(
+        ['/plans/tier1/public'], {}, run_dir='/var/tmp/tmt/run', test_name_regex=regex,
+    )
     assert cmd[-3:] == ['tests', '--name', regex]
 
 

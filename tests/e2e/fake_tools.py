@@ -263,6 +263,9 @@ def docker(args):
         if not src_path.exists():
             out(stderr=f'Error: No such file or directory: {src}\n', code=1)
         dst_path.parent.mkdir(parents=True, exist_ok=True)
+        if dst_path.is_dir():
+            # docker cp puts the source into an existing directory
+            dst_path = dst_path / src_path.name
         if src_path.is_dir():
             shutil.copytree(src_path, dst_path)
         else:
@@ -432,6 +435,21 @@ def tmt(name, config, args, workdir):
             executed[plan] = []
             # tmt stops there, later plans don't run (tmt 1.78)
             break
+        plan_dir = in_fs(name, run_id) / plan.lstrip('/')
+        state = plan_dir / 'discover' / 'tests.yaml'
+        step = plan_dir / 'discover' / 'step.yaml'
+        if step.is_file() and yaml.safe_load(step.read_text())['status'] == 'done':
+            # The run directory has the plan done already: tmt repeats
+            # no step of it, neither discover nor execute, and reports
+            # the old results again
+            executed[plan] = []
+            old = plan_dir / 'execute' / 'results.yaml'
+            if old.is_file() and not discover_only:
+                outcomes.extend(
+                    result['result']
+                    for result in yaml.safe_load(old.read_text()) or []
+                )
+            continue
         tests = [
             test for test in plan_tests(plan)
             if all(
@@ -439,23 +457,16 @@ def tmt(name, config, args, workdir):
                 for regex in test_regexes
             )
         ]
-        plan_dir = in_fs(name, run_id) / plan.lstrip('/')
-        state = plan_dir / 'discover' / 'tests.yaml'
-        if state.is_file() and not discover_only:
-            selected = {test['name'] for test in yaml.safe_load(state.read_text())
-                        if test.get('enabled', True)}
-            tests = [test for test in tests if test['name'] in selected]
-        else:
-            phase_key = (
-                'discover-phase' if '--feeling-safe' in config['tmt_help']
-                else 'discover_phase'
-            )
-            write_step_status(plan_dir, 'done')
-            state.write_text(yaml.safe_dump([
-                {'name': test['name'], 'path': test['name'],
-                 phase_key: split_phase(plan, test['name'])[0]}
-                for test in tests
-            ]))
+        phase_key = (
+            'discover-phase' if '--feeling-safe' in config['tmt_help']
+            else 'discover_phase'
+        )
+        write_step_status(plan_dir, 'done')
+        state.write_text(yaml.safe_dump([
+            {'name': test['name'], 'path': test['name'],
+             phase_key: split_phase(plan, test['name'])[0]}
+            for test in tests
+        ]))
         if discover_only:
             continue
         if tests:
@@ -470,7 +481,7 @@ def tmt(name, config, args, workdir):
             if not config['running']:
                 write_step_status(plan_dir, 'todo', 'execute')
     log_call(
-        'tmt', args, workdir=workdir, context=context,
+        'tmt', args, workdir=workdir, run_id=run_id, context=context,
         environment=environment, feeling_safe=feeling_safe,
         plan_regexes=plan_regexes, test_regexes=test_regexes,
         test_filters=test_filters, discover_only=discover_only,
