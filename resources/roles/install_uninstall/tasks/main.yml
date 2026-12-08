@@ -22,6 +22,7 @@
     is_ea_apache24_mod_lsapi: "{{ pkg_name.startswith('ea-apache24-mod-lsapi') }}"
     is_ea_apache24_mod_cgid: "{{ pkg_name.startswith('ea-apache24-mod_cgid') }}"
     is_ea_apache24_mod_http2: "{{ pkg_name.startswith('ea-apache24-mod_http2') }}"
+    is_nginx_mod_http_geoip2: "{{ pkg_name.startswith('nginx-mod-http-geoip2') }}"
     dnf_args: "{{ default_dnf_args | combine(extra_dnf_args) }}"
     force_install: "{{ force_install_pkgs | select('in', pkg_name) | list | length > 0 }}"
     apt_args:
@@ -106,6 +107,19 @@
   when:
     - is_ea_apache24_mod_http2
     - ansible_facts.os_family == 'RedHat'
+  tags:
+    - install_package
+
+- name: Enable nginx:1.26 module for nginx-mod-http-geoip2 RPM package on EL9
+  ansible.builtin.shell: dnf module enable -y nginx:1.26
+  register: pkg_mgr_result
+  until: pkg_mgr_retry_done | bool
+  retries: "{{ pkg_mgr_retries }}"
+  delay: "{{ pkg_mgr_retry_delay }}"
+  when:
+    - is_nginx_mod_http_geoip2
+    - ansible_facts.os_family == 'RedHat'
+    - ansible_facts.distribution_major_version == '9'
   tags:
     - install_package
 
