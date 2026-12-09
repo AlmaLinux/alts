@@ -13,8 +13,11 @@ from alts.worker import CONFIG
 from alts.worker.runners import DockerRunner
 from alts.worker.runners import base as base_runner
 from alts.worker.runners import docker as docker_runner
+from alts.worker.tmt import plan_discover_phases
 
 COMMIT = 'a' * 40
+# TmtDirs of the stage runs of the fake runner
+TOKEN = '0123456789ab'
 PACKAGE_TESTS = {
     'url': 'https://git.almalinux.org/tests/chrony.git',
     'commit': COMMIT,
@@ -548,6 +551,11 @@ class FakeDockerRunner(DockerRunner):
     """Runs the tmt stage against a fake environment."""
 
     discovered_yaml = DISCOVERED_YAML
+    # discover of /plans/tier1/public in "tmt plans export"
+    exported_discover = {'how': 'fmf', 'filter': 'tier: 1'}
+    # A phase an adjust rule of the plan adds under the context of the
+    # run: tmt applies it again on top of <plan>/main.fmf
+    adjust_phase = None
     # tmt run: exit code and output; status of discover/step.yaml by plan
     tmt_run = (1, 'tmt output', '')
     discover_status: Dict[str, str] = {}
@@ -558,7 +566,11 @@ class FakeDockerRunner(DockerRunner):
         super().__init__(*args, **kwargs)
         self.commands: List[Tuple[str, ...]] = []
         self.copied_to_env: List[Tuple[str, str]] = []
-        self.filtered = {}
+        # <plan>/main.fmf ALTS has written into the copy of the tests
+        self.plan_files: Dict[str, dict] = {}
+        self.plan_texts: Dict[str, str] = {}
+        # The text of /plans/tier1/public/main.fmf in the repository
+        self.repo_plan_text = ''
         self.results = results
         self.tmt_help = tmt_help
         self.env_running = env_running
@@ -573,10 +585,29 @@ class FakeDockerRunner(DockerRunner):
         if args[:2] == ['tmt', '--help']:
             return 0, self.tmt_help, ''
         if args[0] == 'tmt' and 'export' in args:
-            return 0, (
-                '- name: /plans/tier1/public\n'
-                '  discover: {how: fmf, filter: "tier: 1"}\n'
-            ), ''
+            plan_file = self.plan_files.get('/plans/tier1/public')
+            discover = self.exported_discover
+            # tmt >= 1.77 lists the files of the plan node
+            sources = [f'/var/tmp/tmt-tests/{TOKEN}/chrony/plans/tier1.fmf']
+            if plan_file:
+                discover = plan_file['discover'] + [self.adjust_phase] * bool(self.adjust_phase)
+                sources.append(f'/var/tmp/tmt-tests/{TOKEN}/chrony/plans/tier1/public/main.fmf')
+            exported = yaml.safe_dump([{
+                'name': '/plans/tier1/public', 'discover': discover, 'sources': sources,
+            }])
+            # environment of the plan as tmt writes it: the text of the
+            # file, a plain "yes" stays "yes" (YAML 1.2)
+            text = self.plan_texts.get('/plans/tier1/public', self.repo_plan_text)
+            environment = re.search(r'^environment:\n((?:  .*\n)*)', text, re.M)
+            if environment:
+                exported += '  environment:\n' + ''.join(
+                    f'  {line}\n' for line in environment.group(1).splitlines()
+                )
+            return 0, exported, ''
+        if args[:2] == ['rm', '-f'] and args[2].endswith('/main.fmf'):
+            self.plan_files.pop(self._plan_of(args[2]))
+            self.plan_texts.pop(self._plan_of(args[2]))
+            return 0, '', ''
         if args[0] == 'cat' and args[1].endswith('/discover/step.yaml'):
             return 0, 'status: done\n', ''
         if args[0] == 'cat' and args[1].endswith('/discover/tests.yaml'):
@@ -587,9 +618,21 @@ class FakeDockerRunner(DockerRunner):
             return 0, f'chrony-4.6-1.el9.x86_64 {"a" * 64}\n', ''
         return 0, '', ''
 
+    @staticmethod
+    def _plan_of(remote_path: str) -> str:
+        tests = f'/var/tmp/tmt-tests/{TOKEN}/chrony'
+        assert remote_path.startswith(f'{tests}/') and remote_path.endswith('/main.fmf')
+        return remote_path[len(tests):-len('/main.fmf')]
+
     def copy_to_env(self, local_path: str, remote_path: str):
-        if remote_path.endswith('tests.yaml'):
-            self.filtered[remote_path] = yaml.safe_load(Path(local_path).read_text())
+        if remote_path.endswith('/main.fmf'):
+            text = Path(local_path).read_text()
+            if text == self.repo_plan_text:
+                self.plan_files.pop(self._plan_of(remote_path))
+                self.plan_texts.pop(self._plan_of(remote_path))
+                return 0, '', ''
+            self.plan_files[self._plan_of(remote_path)] = yaml.safe_load(text)
+            self.plan_texts[self._plan_of(remote_path)] = text
         else:
             self.copied_to_env.append((local_path, remote_path))
         return 0, '', ''
@@ -630,15 +673,22 @@ def make_fake_runner(
     tmt_help: str = 'Options:\n  --feeling-safe  ...',
     env_running: bool = True,
     package_tests: Optional[dict] = None,
+    plan_text: Optional[str] = None,
 ) -> FakeDockerRunner:
+    """plan_text: plans/tier1/public/main.fmf of the repository."""
     repo = Path(tmp_path, 'tmt_tests', 'chrony')
 
     def fetch_git_commit(url, commit, work_dir, logger):
         assert (url, commit) == (PACKAGE_TESTS['url'], COMMIT)
         repo.mkdir(parents=True)
+        if plan_text is not None:
+            plan = Path(repo, 'plans/tier1/public/main.fmf')
+            plan.parent.mkdir(parents=True)
+            plan.write_text(plan_text)
         return repo, ''
 
     monkeypatch.setattr(base_runner, 'fetch_git_commit', fetch_git_commit)
+    monkeypatch.setattr(base_runner.TmtDirs, 'new', classmethod(lambda cls: cls(TOKEN)))
     runner = FakeDockerRunner(
         'task_id',
         task_is_aborted,
@@ -651,6 +701,7 @@ def make_fake_runner(
         env_running=env_running,
     )
     runner._work_dir = str(tmp_path)
+    runner.repo_plan_text = plan_text or ''
     return runner
 
 
@@ -661,6 +712,37 @@ def get_tmt_command(runner: FakeDockerRunner) -> List[str]:
     ]
     assert len(commands) == 1
     return commands[0]
+
+
+def get_selected_tests(
+    runner: FakeDockerRunner,
+    names: List[str],
+    phase: Optional[str] = None,
+) -> List[str]:
+    """
+    The names (without the discover phase prefix) the tmt run selects in
+    the phase (the first one by default) of /plans/tier1/public: ALTS
+    has listed the tests the rules leave out in another run directory
+    and has written the plan with them excluded, the run that executes
+    the tests has no test names on its command line.
+    """
+    discover = [
+        list(cmd) for cmd in runner.commands
+        if 'tmt' in cmd and 'discover' in cmd and 'provision' not in cmd
+    ]
+    assert len(discover) == 1
+    assert discover[0][discover[0].index('--id') + 1] == f'/var/tmp/tmt/{TOKEN}/discover'
+    cmd = get_tmt_command(runner)
+    assert cmd[cmd.index('--id') + 1] == f'/var/tmp/tmt/{TOKEN}/run'
+    assert '--name' not in cmd[cmd.index('plans') + 2::2]
+    plan_file = runner.plan_files['/plans/tier1/public']
+    assert plan_file['discover+'] == []
+    phases = plan_discover_phases(plan_file)
+    (data,) = [item for item in phases if item['name'] == (phase or phases[0]['name'])]
+    return [
+        name for name in names
+        if not any(re.search(regex, name) for regex in data.get('exclude', []))
+    ]
 
 
 class TestRunTmtTests:
@@ -688,7 +770,7 @@ class TestRunTmtTests:
             )
         assert runner.copied_to_env == [
             (str(Path(tmp_path, 'tmt_tests', 'chrony')),
-             '/var/tmp/tmt-tests/chrony'),
+             f'/var/tmp/tmt-tests/{TOKEN}/chrony'),
         ]
         enable = ('dnf', 'module', 'enable', '-y', 'chrony:stable:121')
         download = ('dnf', 'download', '--repo=build-br', '--arch=x86_64',
@@ -704,9 +786,12 @@ class TestRunTmtTests:
         assert 'component=chrony' in cmd
         # The internal plan is not run, the skipped test is left out
         # of the tmt run
-        assert cmd[cmd.index('plans'):] == ['plans', '--name', '^/plans/tier1/public$']
-        selected, = runner.filtered.values()
-        assert [item['name'] for item in selected if item.get('enabled', True)] == ['/Sanity/basic', '/Sanity/reboot-other']
+        assert cmd[cmd.index('plans'):] == [
+            'plans', '--name', '^/plans/tier1/public$',
+        ]
+        assert get_selected_tests(
+            runner, ['/Sanity/basic', '/Sanity/reboot', '/Sanity/reboot-other'],
+        ) == ['/Sanity/basic', '/Sanity/reboot-other']
 
         assert runner.skipped_tmt_tests == [
             'tmt_test_/Sanity/reboot',
@@ -791,6 +876,10 @@ class TestRunTmtTests:
             '  discover-phase: cups-filters-public\n',
         )
         monkeypatch.setattr(FakeDockerRunner, 'tmt_run', (0, 'tmt output', ''))
+        monkeypatch.setattr(FakeDockerRunner, 'exported_discover', [
+            {'name': 'cups-public', 'how': 'fmf'},
+            {'name': 'cups-filters-public', 'how': 'fmf'},
+        ])
         results_yaml = (
             '- name: /cups-public/Sanity/basic-commands\n'
             '  result: pass\n'
@@ -807,9 +896,11 @@ class TestRunTmtTests:
             skipped_tests=[skip_rule],
         )
         assert exit_code == 0, stderr
-        selected, = runner.filtered.values()
-        assert [item['name'] for item in selected if item.get('enabled', True)] == [
-            '/cups-public/Sanity/basic-commands', '/cups-filters-public/Sanity/smoke',
+        assert get_selected_tests(runner, [
+            '/Sanity/basic-commands', '/Sanity/cups-systemd-units-smoke',
+        ]) == ['/Sanity/basic-commands']
+        assert get_selected_tests(runner, ['/Sanity/smoke'], 'cups-filters-public') == [
+            '/Sanity/smoke',
         ]
         assert runner.skipped_tmt_tests == [
             'tmt_test_/cups-public/Sanity/cups-systemd-units-smoke',
@@ -819,6 +910,161 @@ class TestRunTmtTests:
             'tmt_test_/cups-public/Sanity/basic-commands',
         ]
         assert 'is skipped but has run' not in stdout
+
+    def test_same_name_in_another_phase_runs(self, tmp_path, monkeypatch):
+        """
+        A rule for /one/Sanity/reboot leaves the test out of the phase
+        one only: /two/Sanity/reboot runs.
+        """
+        monkeypatch.setattr(
+            FakeDockerRunner,
+            'discovered_yaml',
+            '- name: /one/Sanity/reboot\n  discover-phase: one\n'
+            '- name: /two/Sanity/reboot\n  discover-phase: two\n'
+            '- name: /two/Sanity/basic\n  discover-phase: two\n',
+        )
+        monkeypatch.setattr(FakeDockerRunner, 'exported_discover', [
+            {'name': 'one', 'how': 'fmf'}, {'name': 'two', 'how': 'fmf'},
+        ])
+        monkeypatch.setattr(FakeDockerRunner, 'tmt_run', (0, 'tmt output', ''))
+        runner = make_fake_runner(
+            tmp_path,
+            monkeypatch,
+            {'/plans/tier1/public': (
+                '- name: /two/Sanity/reboot\n  result: pass\n'
+                '- name: /two/Sanity/basic\n  result: pass\n'
+            )},
+        )
+        exit_code, stdout, stderr = runner.run_tmt_tests(
+            PUBLIC_TESTS, skipped_tests=['tmt_test_/one/Sanity/reboot'],
+        )
+        assert exit_code == 0, stderr
+        assert get_selected_tests(runner, ['/Sanity/reboot'], 'one') == []
+        assert get_selected_tests(runner, ['/Sanity/reboot', '/Sanity/basic'], 'two') == [
+            '/Sanity/reboot', '/Sanity/basic',
+        ]
+        assert runner.skipped_tmt_tests == ['tmt_test_/one/Sanity/reboot']
+        assert sorted(runner.artifacts['tmt']) == [
+            'tmt_test_/two/Sanity/basic', 'tmt_test_/two/Sanity/reboot',
+        ]
+
+    @pytest.mark.parametrize(
+        'skip_rule, plan_runs',
+        [
+            pytest.param('tmt_test_/Sanity/reboot', False, id='rule-matches-a-test'),
+            pytest.param('tmt_test_/Sanity/none', True, id='rule-matches-nothing'),
+        ],
+    )
+    def test_plan_tmt_changes_otherwise(self, tmp_path, monkeypatch, skip_rule, plan_runs):
+        """
+        An adjust rule of the plan adds a discover phase under the context
+        of the run: tmt would apply it on top of <plan>/main.fmf once
+        more. ALTS removes the file; the plan doesn't run if a rule
+        matches one of its tests, it runs as it is otherwise.
+        """
+        monkeypatch.setattr(FakeDockerRunner, 'adjust_phase', {'name': 'extra', 'how': 'shell'})
+        monkeypatch.setattr(FakeDockerRunner, 'tmt_run', (0, 'tmt output', ''))
+        runner = make_fake_runner(tmp_path, monkeypatch, {'/plans/tier1/public': RESULTS_YAML})
+        try:
+            runner.run_tmt_tests(PUBLIC_TESTS, skipped_tests=[skip_rule])
+        except TmtTestsError:
+            pass
+        stage = runner.artifacts['tmt_tests']
+        assert runner.plan_files == {}
+        provision = [cmd for cmd in runner.commands if 'tmt' in cmd and 'provision' in cmd]
+        if plan_runs:
+            assert len(provision) == 1
+            assert 'Plan /plans/tier1/public runs as it is' in stage['stdout']
+            assert runner.tmt_report['plans'][0]['counts']
+            return
+        assert stage['exit_code'] == 1
+        assert provision == []
+        (plan,) = runner.tmt_report['plans']
+        assert plan['error'].startswith(
+            'Cannot leave the skipped tests out: tmt gives another plan',
+        )
+        assert runner.skipped_tmt_tests == []
+
+    def test_plan_values_stay_as_tmt_reads_them(self, tmp_path, monkeypatch):
+        """
+        The plan has its main.fmf. ALTS writes the discover phases into it
+        and leaves the rest of the file as it is: PyYAML (YAML 1.1) reads
+        "yes" as true, "0755" as 493 and "1:30" as 90, tmt (YAML 1.2)
+        reads them as strings, and the tests get FLAG=yes.
+        """
+        monkeypatch.setattr(FakeDockerRunner, 'tmt_run', (0, 'tmt output', ''))
+        head = (
+            '# chrony tier 1\n'
+            'summary: Tier 1 tests\n'
+            'environment:\n'
+            '  FLAG: yes\n'
+            '  MODE: 0755\n'
+            '  TIME: 1:30\n'
+        )
+        tail = 'execute:\n  how: tmt\n'
+        runner = make_fake_runner(
+            tmp_path, monkeypatch, {'/plans/tier1/public': RESULTS_YAML},
+            plan_text=f"{head}discover:\n  how: fmf\n  filter: 'tier: 1'\n{tail}",
+        )
+        with pytest.raises(TmtTestsError):
+            runner.run_tmt_tests(PUBLIC_TESTS, skipped_tests=['tmt_test_/Sanity/reboot'])
+        text = runner.plan_texts['/plans/tier1/public']
+        assert text.startswith(head + tail)
+        assert get_selected_tests(runner, ['/Sanity/reboot', '/Sanity/reboot-other']) == [
+            '/Sanity/reboot-other',
+        ]
+        assert 'Skip rules of /plans/tier1/public' in runner.artifacts['tmt_tests']['stdout']
+
+    def test_plan_check_compares_the_values_as_text(self, tmp_path, monkeypatch):
+        """
+        A main.fmf written back by PyYAML: FLAG: yes becomes FLAG: true.
+        PyYAML reads both as true, the check compares what tmt exports
+        as text and doesn't run the plan.
+        """
+        def write_back(text, discover):
+            node = dict(yaml.safe_load(text), discover=json.loads(json.dumps(discover)))
+            node['discover+'] = []
+            return yaml.safe_dump(node, sort_keys=False)
+
+        monkeypatch.setattr(base_runner, 'write_plan_discover', write_back)
+        monkeypatch.setattr(FakeDockerRunner, 'tmt_run', (0, 'tmt output', ''))
+        runner = make_fake_runner(
+            tmp_path, monkeypatch, {'/plans/tier1/public': RESULTS_YAML},
+            plan_text="environment:\n  FLAG: yes\ndiscover:\n  how: fmf\n  filter: 'tier: 1'\n",
+        )
+        try:
+            runner.run_tmt_tests(PUBLIC_TESTS, skipped_tests=['tmt_test_/Sanity/reboot'])
+        except TmtTestsError:
+            pass
+        assert runner.plan_files == {}
+        assert [cmd for cmd in runner.commands if 'tmt' in cmd and 'provision' in cmd] == []
+        (plan,) = runner.tmt_report['plans']
+        assert plan['error'].startswith(
+            'Cannot leave the skipped tests out: '
+            'tmt gives another plan with the excluded tests (different: environment)',
+        )
+
+    @pytest.mark.parametrize(
+        'plan_text', ['', '# nothing here\n', '---\n# nothing\n'],
+        ids=['empty', 'comment', 'document-start'],
+    )
+    def test_empty_plan_file(self, tmp_path, monkeypatch, plan_text):
+        """
+        An empty main.fmf, or one with only comments: fmf reads an empty
+        node, the plan data are in plans/tier1/public.fmf.
+        """
+        monkeypatch.setattr(FakeDockerRunner, 'tmt_run', (0, 'tmt output', ''))
+        runner = make_fake_runner(
+            tmp_path, monkeypatch, {'/plans/tier1/public': RESULTS_YAML}, plan_text=plan_text,
+        )
+        with pytest.raises(TmtTestsError):
+            runner.run_tmt_tests(PUBLIC_TESTS, skipped_tests=['tmt_test_/Sanity/reboot'])
+        assert runner.plan_texts['/plans/tier1/public'].startswith(plan_text)
+        assert get_selected_tests(runner, ['/Sanity/reboot', '/Sanity/reboot-other']) == [
+            '/Sanity/reboot-other',
+        ]
+        assert 'tmt_test_/Sanity/reboot' in runner.skipped_tmt_tests
+        assert 'tmt_test_/Sanity/reboot-other' not in runner.skipped_tmt_tests
 
     def test_skipped_test_that_has_run_fails_the_plan(self, tmp_path, monkeypatch):
         runner = make_fake_runner(tmp_path, monkeypatch, {'/plans/tier1/public': RESULTS_YAML})

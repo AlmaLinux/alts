@@ -211,6 +211,18 @@ class Flow:
             if call['discover_only'] is discover_only
         ]
 
+    def plan_file(self, tmt_run: dict, plan: str) -> Optional[dict]:
+        """
+        <plan>/main.fmf ALTS has written into the copy of the tests the
+        tmt run has run in, with the skipped tests excluded.
+        """
+        (name,) = self.containers()
+        path = Path(
+            self.state, 'containers', name, 'fs', tmt_run['workdir'].lstrip('/'),
+            plan.lstrip('/'), 'main.fmf',
+        )
+        return yaml.safe_load(path.read_text()) if path.is_file() else None
+
     def containers(self) -> Dict[str, dict]:
         return {
             path.name: json.loads(Path(path, 'config.json').read_text())
@@ -271,14 +283,18 @@ def test_grep_component_task(flow: Flow):
     variables = flow.provision_variables()
     assert "'tmt_is_needed': True" in variables
     assert "'pytest_is_needed': False" in variables
-    assert '/var/tmp/tmt-tests/grep' in [
+    # A new directory of the tests and of the tmt run for every stage run
+    (tests_copy,) = [
         call['args'][2].split(':', 1)[1] for call in flow.calls('docker')
         if call['args'][0] == 'cp' and ':' in call['args'][2]
     ]
+    token = tests_copy.split('/')[-2]
+    assert tests_copy == f'/var/tmp/tmt-tests/{token}/grep'
 
     # tmt command: plans of the payload, its context, --feeling-safe
     (tmt_run,) = flow.tmt_runs()
-    assert tmt_run['workdir'] == '/var/tmp/tmt-tests/grep'
+    assert tmt_run['workdir'] == tests_copy
+    assert tmt_run['run_id'] == f'/var/tmp/tmt/{token}/run'
     assert tmt_run['feeling_safe'] is True
     assert tmt_run['context'] == {
         'distro': 'almalinux-9.9,centos-stream-9,rhel-9.9',
@@ -456,17 +472,25 @@ def test_synthetic_plans(
     (container,) = flow.containers().values()
     assert_init_container(container, image)
 
-    # The skipped test is left out of the tmt run itself
+    # The skipped test is left out of the tmt run itself: the discover
+    # phase of its plan excludes it
     (discover,) = flow.tmt_runs(discover_only=True)
     assert discover['test_regexes'] == []
     (tmt_run,) = flow.tmt_runs()
+    assert tmt_run['test_regexes'] == []
+    assert flow.plan_file(tmt_run, '/plans/e2e/gating') == {
+        'discover': [{
+            'how': 'fmf', 'test': ['^/e2e/(pass|fail|skipme)$'], 'name': 'default-0',
+            'exclude': [r'^(?:/e2e/skipme)$'],
+        }],
+        'discover+': [],
+    }
     assert tmt_run['feeling_safe'] is feeling_safe
     assert tmt_run['context']['distro'] == distro
     assert tmt_run['plan_regexes'] == [
         r'^/plans/e2e/gating$',
         r'^/plans/e2e/info$',
     ]
-    assert tmt_run['test_regexes'] == []
     assert tmt_run['executed'] == {
         '/plans/e2e/gating': ['/e2e/pass', '/e2e/fail'],
         '/plans/e2e/info': ['/e2e/pass', '/e2e/warn', '/e2e/skipped-by-tmt'],
@@ -542,12 +566,13 @@ def test_reboot_stops_container(flow: Flow, tmp_path: Path):
         },
     }
     tmt_tests = result['tmt_tests']
-    # The info plan has no results: the stage itself has failed
+    # The info plan has no results: the stage itself has failed. tmt has
+    # died before the plan, the run has nothing of it
     assert tmt_tests['success'] is False
     assert tmt_tests['tmt_exit_code'] == 143
     assert tmt_tests['plans'] == [
         {'name': '/plans/e2e/gating', 'error': 'execute failed'},
-        {'name': '/plans/e2e/info', 'error': 'provision failed'},
+        {'name': '/plans/e2e/info', 'error': 'plan not run'},
         {'name': '/plans/e2e/internal', 'error': 'excluded: internal plan'},
     ]
     assert result['stop_environment'] == {'success': True}

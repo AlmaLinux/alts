@@ -73,29 +73,32 @@ from alts.worker.executors.command import CommandExecutor
 from alts.worker.executors.shell import ShellExecutor
 from alts.worker.tmt import (
     TEST_ARTIFACTS_DIR,
-    TMT_RUN_DIR,
     TMT_SECTION_NAME,
     TMT_STAGE_NAME,
-    TMT_TESTS_DIR,
+    DiscoveredTest,
+    TmtDirs,
     TmtResult,
+    TmtSkipRules,
     build_tmt_command,
     build_tmt_context,
     count_outcomes,
+    exclude_from_discover,
     extract_step_errors,
-    filter_discovered_tests,
     find_internal_plans,
     format_result_summary,
     get_output_log,
-    has_test_skips,
     get_tmt_test_key,
-    is_tmt_test_skipped,
     make_result_keys,
     parse_exported_plans,
+    parse_discovered_tests,
     parse_os_release,
     parse_step_status,
+    plan_discover_phases,
     plan_name_regex,
     plan_had_no_tests,
+    result_phase,
     read_discovered_tests,
+    write_plan_discover,
     read_output_tail,
     read_plan_results,
     tmt_exit_matches_results,
@@ -1694,13 +1697,17 @@ class BaseRunner(object):
             )
         return 0, f'Installed build packages from {build_repo}: {", ".join(sorted(expected))}', ''
 
-    def _get_tmt_internal_plans(
+    def _export_tmt_plans(
         self,
         workdir: str,
         context_args: List[str],
         plans: List[str],
         log: List[str],
-    ) -> Dict[str, str]:
+    ) -> Tuple[Dict[str, dict], Dict[str, dict]]:
+        """
+        "tmt plans export" of the plans by name, {} if it fails: as
+        PyYAML reads it and verbatim (parse_exported_plans).
+        """
         exit_code, stdout, stderr = self.exec_command(
             'tmt',
             *context_args,
@@ -1711,26 +1718,131 @@ class BaseRunner(object):
             *[plan_name_regex(plan) for plan in plans],
             workdir=workdir,
         )
-        exported = []
-        if exit_code == 0:
-            try:
-                exported = parse_exported_plans(stdout)
-            except Exception as e:
-                log.append(f'Cannot parse "tmt plans export": {e}')
-        else:
+        if exit_code != 0:
             log.append(f'"tmt plans export" has failed:\n{stderr}')
-        return find_internal_plans(plans, exported)
+            return {}, {}
+        try:
+            return tuple(
+                {
+                    plan['name']: plan
+                    for plan in parse_exported_plans(stdout, verbatim=verbatim)
+                    if isinstance(plan.get('name'), str)
+                }
+                for verbatim in (False, True)
+            )
+        except Exception as e:
+            log.append(f'Cannot parse "tmt plans export": {e}')
+            return {}, {}
 
-    def _filter_tmt_discovery(
+    def _exclude_tmt_tests_in_plans(
         self,
+        repo_path: Path,
+        remote_src: str,
         plans: List[str],
-        skipped_tests: List[str],
-    ) -> Tuple[Dict[str, str], Dict[str, set]]:
-        """Apply skips to the saved run state before any tests can execute."""
-        errors = {}
-        excluded_names = {}
+        exported: Dict[str, dict],
+        rules: TmtSkipRules,
+        context_args: List[str],
+        log: List[str],
+    ) -> Dict[str, str]:
+        """
+        Writes <plan>/main.fmf into the copy of the tests in the
+        environment: the discover phases of the plan as "tmt plans
+        export" gives them, without the tests the skip rules match
+        (exclude_from_discover). fmf reads the directory of a node last,
+        so they override what the other files give the plan, and
+        "discover+: []" drops a "discover+" of those files, which would
+        apply once more. The tmt run that executes the tests applies them
+        to the tests it discovers itself, phase by phase.
+
+        exported is the verbatim export (parse_exported_plans): the
+        phases are written back as tmt has written them, the other keys
+        of an existing main.fmf stay as they are (write_plan_discover).
+        PyYAML reads YAML 1.1, tmt YAML 1.2: what PyYAML would write back
+        isn't always what tmt has read ("yes" becomes true).
+
+        tmt applies the adjust rules of the plan on top again: a rule
+        that changes discover under the context of the run would apply
+        twice. "tmt plans export" has to give the plan as before, value
+        by value as text, only with the new discover, or its file is put
+        back.
+
+        Returns {plan: why} for the plans left as they are.
+        """
+        unchanged = {}
+        written = {}
         for plan in plans:
-            path = f'{TMT_RUN_DIR}{plan}/discover'
+            data = exported.get(plan)
+            if not data:
+                unchanged[plan] = '"tmt plans export" has not given the plan'
+                continue
+            if data.get('plan'):
+                unchanged[plan] = 'the plan imports another one'
+                continue
+            phases = plan_discover_phases(data)
+            discover = exclude_from_discover(phases, rules)
+            if discover == phases:
+                continue
+            relative = Path(plan.lstrip('/'), 'main.fmf')
+            original = Path(repo_path, relative)
+            try:
+                text = write_plan_discover(
+                    original.read_text() if original.is_file() else '', discover,
+                )
+            except (OSError, ValueError, yaml.YAMLError) as exc:
+                unchanged[plan] = f'Cannot write the skip rules into {relative}: {exc}'
+                continue
+            local = Path(self._work_dir, 'tmt_plans', relative)
+            local.parent.mkdir(parents=True, exist_ok=True)
+            local.write_text(text)
+            remote = f'{remote_src}/{relative}'
+            self.exec_command('mkdir', '-p', f'{remote_src}/{relative.parent}')
+            exit_code, _, stderr = self.copy_to_env(str(local), remote)
+            if exit_code != 0:
+                unchanged[plan] = f'Cannot copy {relative} into the environment: {stderr}'
+                continue
+            written[plan] = (discover, original if original.is_file() else None, remote)
+        if not written:
+            return unchanged
+
+        def normalized(data: dict) -> dict:
+            # Where the data come from: tmt >= 1.77 lists the files of the
+            # node, <plan>/main.fmf too
+            data = {
+                key: value for key, value in data.items()
+                if key not in ('sources', 'web-link')
+            }
+            return dict(data, discover=plan_discover_phases(data))
+
+        _, changed = self._export_tmt_plans(remote_src, context_args, list(written), log)
+        for plan, (discover, original, remote) in written.items():
+            expected = normalized(dict(exported[plan], discover=discover))
+            got = normalized(changed[plan]) if plan in changed else {}
+            if got == expected:
+                log.append(f'Skip rules of {plan}: {Path(plan.lstrip("/"), "main.fmf")}')
+                continue
+            different = sorted(
+                str(key) for key in {*expected, *got} if expected.get(key) != got.get(key)
+            )
+            unchanged[plan] = (
+                'tmt gives another plan with the excluded tests '
+                f'(different: {", ".join(different)}): {got.get("discover")}'
+            )
+            if original:
+                self.copy_to_env(str(original), remote)
+            else:
+                self.exec_command('rm', '-f', remote)
+        return unchanged
+
+    def _read_tmt_discovery(
+        self,
+        run_dir: str,
+        plans: List[str],
+    ) -> Tuple[Dict[str, str], Dict[str, List[DiscoveredTest]]]:
+        """The tests "tmt run discover" has found in run_dir."""
+        errors = {}
+        discovered = {}
+        for plan in plans:
+            path = f'{run_dir}{plan}/discover'
             try:
                 code, status, _ = self.exec_command('cat', f'{path}/step.yaml')
                 if code or parse_step_status(status) != 'done':
@@ -1740,30 +1852,10 @@ class BaseRunner(object):
                 if code:
                     errors[plan] = f'Cannot read discovered tests: {err}'
                     continue
-                selected, excluded = filter_discovered_tests(text, skipped_tests)
+                discovered[plan] = parse_discovered_tests(text)
             except (ValueError, yaml.YAMLError) as exc:
                 errors[plan] = str(exc)
-                continue
-            if excluded:
-                with tempfile.NamedTemporaryFile(mode='w', dir=self._work_dir) as filtered:
-                    yaml.safe_dump(selected, filtered)
-                    filtered.flush()
-                    code, _, err = self.copy_to_env(filtered.name, f'{path}/tests.yaml')
-                if code:
-                    errors[plan] = f'Cannot save skipped tests: {err}'
-                    continue
-                # Newer tmt writes pending results during discovery and
-                # retains them on resume. Rebuild them from the filtered list.
-                code, _, err = self.exec_command(
-                    'rm', '-f', f'{TMT_RUN_DIR}{plan}/execute/results.yaml',
-                )
-                if code:
-                    errors[plan] = f'Cannot reset pending tmt results: {err}'
-                    continue
-                excluded_names[plan] = {test.name for test in excluded}
-                for test in excluded:
-                    self._add_skipped_tmt_test(get_tmt_test_key(test.name))
-        return errors, excluded_names
+        return errors, discovered
 
     @staticmethod
     def _read_tmt_plan(
@@ -1878,8 +1970,9 @@ class BaseRunner(object):
         )
         if not repo_path:
             return fail_before_run(error)
-        remote_src = f'{TMT_TESTS_DIR}/{repo_path.name}'
-        self.exec_command('mkdir', '-p', TMT_TESTS_DIR)
+        dirs = TmtDirs.new()
+        remote_src = f'{dirs.tests}/{repo_path.name}'
+        self.exec_command('mkdir', '-p', dirs.tests)
         exit_code, _, stderr = self.copy_to_env(str(repo_path), remote_src)
         if exit_code != 0:
             return fail_before_run(f'Cannot copy the tests into the environment:\n{stderr}')
@@ -1911,12 +2004,13 @@ class BaseRunner(object):
                 + ', '.join(ignored_keys)
             )
 
-        internal_plans = self._get_tmt_internal_plans(
+        exported, exported_verbatim = self._export_tmt_plans(
             remote_src,
             context_args,
             tmt_config.plans,
             log,
         )
+        internal_plans = find_internal_plans(tmt_config.plans, list(exported.values()))
         report['excluded_plans'] = [
             {'name': plan, 'reason': self.redact(reason)}
             for plan, reason in internal_plans.items()
@@ -1935,17 +2029,28 @@ class BaseRunner(object):
             'feeling_safe': '--feeling-safe' in tmt_help + tmt_help_err,
             'timeout': CONFIG.tmt_exec_timeout,
         }
-        excluded_names = {}
-        if has_test_skips(skipped_tests):
-            # Resume the exact same run. Both supported tmt versions load the
-            # completed discover step from tests.yaml instead of discovering
-            # again, so duplicate names in different phases remain distinct.
+        rules = TmtSkipRules(skipped_tests)
+        phase_names = {
+            plan: [phase['name'] for phase in plan_discover_phases(exported.get(plan, {}))]
+            for plan in plans
+        }
+        if rules:
+            # The tests the skip rules leave out, for skipped_tests. The
+            # run that executes the tests leaves them out itself, by the
+            # exclude of the discover phases, from what it discovers.
+            # It isn't a resumed run either: on tmt 1.26 a run resumed
+            # from discover/tests.yaml loses the beakerlib libraries of
+            # the tests, it keeps only their packages, and "rlImport
+            # --all" finds nothing.
             discover_code, discover_out, discover_err = self.exec_command(
-                *build_tmt_command(plans, context, discover_only=True, **command_options),
+                *build_tmt_command(
+                    plans, context, discover_only=True,
+                    run_dir=dirs.discover, **command_options,
+                ),
                 workdir=remote_src,
                 timeout=CONFIG.tmt_exec_timeout + 300,
             )
-            filter_errors, excluded_names = self._filter_tmt_discovery(plans, skipped_tests)
+            filter_errors, discovered = self._read_tmt_discovery(dirs.discover, plans)
             if discover_code or filter_errors:
                 report['tmt_exit_code'] = discover_code
                 for plan, error in filter_errors.items():
@@ -1955,11 +2060,36 @@ class BaseRunner(object):
                     )
                 log.extend(['tmt discovery output:', discover_out, discover_err])
                 return 1, '\n'.join(log), 'Cannot apply tmt skips before execution'
+            excluded = {}
+            for plan, tests in discovered.items():
+                if not phase_names[plan]:
+                    phase_names[plan] = sorted({test.phase for test in tests})
+                several = len(phase_names[plan]) > 1
+                excluded[plan] = [
+                    test for test in tests
+                    if rules.match(test.name, test.phase if several else None)
+                ]
+            unchanged = self._exclude_tmt_tests_in_plans(
+                repo_path, remote_src, plans, exported_verbatim, rules, context_args, log,
+            )
+            for plan, reason in unchanged.items():
+                if excluded.get(plan):
+                    error = f'Cannot leave the skipped tests out: {reason}'
+                    plan_reports[plan]['error'] = self.redact(error)
+                    log.append(f'Plan {plan} is not run. {error}')
+                else:
+                    log.append(f'Plan {plan} runs as it is, no skip rule matches its tests: {reason}')
+            plans = [plan for plan in plans if not (plan in unchanged and excluded.get(plan))]
+            if not plans:
+                return 1, '\n'.join(log), 'Cannot leave the skipped tests out of the plans'
+            for plan in plans:
+                for test in excluded.get(plan, []):
+                    self._add_skipped_tmt_test(get_tmt_test_key(test.name))
             if self._skipped_tmt_tests:
                 log.append('Skipped tests:')
                 log.extend(f'  {key}' for key in self._skipped_tmt_tests)
 
-        cmd = build_tmt_command(plans, context, **command_options)
+        cmd = build_tmt_command(plans, context, run_dir=dirs.run, **command_options)
         log.append(f'Command: {" ".join(shlex.quote(arg) for arg in cmd)}')
         self._logger.info('Running tmt tests on %s', self.env_name)
         try:
@@ -1981,8 +2111,10 @@ class BaseRunner(object):
                 'probably a test rebooted it'
             )
 
-        local_run_dir = Path(self._work_dir, 'tmt_run')
-        exit_code, _, stderr = self.copy_from_env(TMT_RUN_DIR, str(local_run_dir))
+        # A new directory too: docker cp puts the run into an existing one
+        local_run_dir = Path(self._work_dir, 'tmt_run', dirs.token)
+        local_run_dir.parent.mkdir(parents=True, exist_ok=True)
+        exit_code, _, stderr = self.copy_from_env(dirs.run, str(local_run_dir))
         log.extend(['', 'tmt output:', tmt_stdout, tmt_stderr])
         if exit_code:
             return 1, '\n'.join(log), f'Cannot copy the tmt run directory: {stderr}'
@@ -1993,8 +2125,7 @@ class BaseRunner(object):
             plan_dir = local_run_dir / plan.lstrip('/')
             plan_results, error = self._read_tmt_plan(plan_dir, plan, tmt_output)
             if any(
-                result.name in excluded_names.get(plan, ())
-                or is_tmt_test_skipped(result.name, skipped_tests)
+                rules.match(result.name, result_phase(result.name, phase_names[plan]))
                 for result in plan_results
             ):
                 error = 'A test excluded from this plan was reported by tmt'

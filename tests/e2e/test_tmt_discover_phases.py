@@ -1,12 +1,13 @@
 """
 Flow tests of a component task whose plan has several discover phases,
 like the plans of tests/cups: tmt names a test /<phase>/<name> in the
-results, but "tmt run tests --name", with which ALTS leaves the skipped
-tests out of the run, sees /<name>. A skip rule must work in both forms,
-or a test calling reboot runs and aborts the whole tmt run (pilot import
+results, but the discover phase, which ALTS gives an exclude for the
+skipped tests, sees /<name>. A skip rule must work in both forms, or
+a test calling reboot runs and aborts the whole tmt run (pilot import
 of 2026-11-26). Data: tests/fixtures/tmt/cups-al9.
 """
 
+import re
 from pathlib import Path
 
 import pytest
@@ -89,17 +90,28 @@ def test_skipped_reboot_test_is_not_run(
     # the phase in discover-phase (tmt 1.26: discover_phase)
     (discover,) = flow.tmt_runs(discover_only=True)
     assert discover['plan_regexes'] == [r'^/plans/tier2\-tier3/public$']
-    tests_yaml = Path(
-        flow.state, 'containers', next(iter(flow.containers())), 'fs',
-        'var/tmp/tmt/run', PLAN.lstrip('/'), 'discover', 'tests.yaml',
+    fs = Path(flow.state, 'containers', next(iter(flow.containers())), 'fs')
+    tests_yaml = (
+        fs / discover['run_id'].lstrip('/') / PLAN.lstrip('/') / 'discover' / 'tests.yaml'
     ).read_text()
     assert f'{phase_key}: cups-public' in tests_yaml
+    assert REBOOT_TEST in [test['name'] for test in yaml.safe_load(tests_yaml)]
 
+    # The tmt run that executes the tests leaves the reboot test out by
+    # the exclude of the cups-public phase in <plan>/main.fmf of the copy
+    # of the tests, it doesn't resume the discovery run (on tmt 1.26 a
+    # resumed run loses the beakerlib libraries of the tests)
     (tmt_run,) = flow.tmt_runs()
     assert tmt_run['test_regexes'] == []
-    assert next(test for test in yaml.safe_load(tests_yaml)
-                if test["name"] == REBOOT_TEST)["enabled"] is False
+    phases = flow.plan_file(tmt_run, PLAN)['discover']
+    assert [phase['name'] for phase in phases] == ['cups-public', 'cups-extra']
+    (exclude,) = phases[0]['exclude']
+    assert re.search(exclude, '/Sanity/cups-systemd-units-smoke')
     assert tmt_run['executed'] == {PLAN: OTHER_TESTS}
+    run_tests = yaml.safe_load(
+        (fs / tmt_run['run_id'].lstrip('/') / PLAN.lstrip('/') / 'discover' / 'tests.yaml').read_text(),
+    )
+    assert [test['name'] for test in run_tests] == OTHER_TESTS
 
     assert result['skipped_tests'] == [f'tmt_test_{REBOOT_TEST}']
     assert {

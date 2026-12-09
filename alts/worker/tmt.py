@@ -7,9 +7,10 @@ The stage itself is BaseRunner.run_tmt_tests().
 
 import fnmatch
 import re
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 import yaml
 
@@ -18,18 +19,22 @@ __all__ = [
     'TMT_STAGE_NAME',
     'TMT_TEST_PREFIX',
     'DiscoveredTest',
+    'TmtDirs',
     'TmtResult',
     'build_tmt_command',
     'build_tmt_context',
     'build_distro_context',
     'extract_step_errors',
-    'filter_discovered_tests',
+    'TmtSkipRules',
+    'exclude_from_discover',
     'find_internal_plans',
     'get_tmt_test_key',
-    'is_tmt_test_skipped',
+    'plan_discover_phases',
+    'result_phase',
     'parse_os_release',
     'parse_step_status',
     'read_output_tail',
+    'write_plan_discover',
 ]
 
 # Result section of the single tmt tests, like 'third_party' for the
@@ -48,9 +53,9 @@ TMT_HOME = '/root'
 # Set by ALTS for every test, "-e KEY=VALUE" of "tmt run" (tmt 1.26 and
 # newer); the environment of the payload can't override them
 TMT_ENVIRONMENT = {'HOME': TMT_HOME, 'PATH': TMT_PATH}
-# tmt work directory like in CentOS CI: the test user can't read
+# tmt work directories like in CentOS CI: the test user can't read
 # the test files in the home directory of root
-TMT_RUN_DIR = '/var/tmp/tmt/run'
+TMT_WORK_DIR = '/var/tmp/tmt'
 TMT_TESTS_DIR = '/var/tmp/tmt-tests'
 # Where CentOS CI puts the RPMs of the build, tests look for them there
 TEST_ARTIFACTS_DIR = '/var/share/test-artifacts'
@@ -98,28 +103,47 @@ class TmtResult:
 
 
 @dataclass(frozen=True)
+class TmtDirs:
+    """
+    Directories of one run of the tmt stage in the environment, new for
+    every run: tmt doesn't repeat the steps a run directory has done
+    and reports its old results again, "docker cp" puts the tests into
+    an existing directory instead of replacing it. A stage run again in
+    the same environment (a retry, an environment kept for debugging)
+    or another one beside it doesn't see them.
+    """
+
+    token: str
+
+    @classmethod
+    def new(cls) -> 'TmtDirs':
+        return cls(uuid.uuid4().hex[:12])
+
+    @property
+    def tests(self) -> str:
+        """Where the copy of the tests repository goes."""
+        return f'{TMT_TESTS_DIR}/{self.token}'
+
+    @property
+    def run(self) -> str:
+        """--id of the tmt run that executes the tests."""
+        return f'{TMT_WORK_DIR}/{self.token}/run'
+
+    @property
+    def discover(self) -> str:
+        """--id of the discovery of the tests the skip rules leave out."""
+        return f'{TMT_WORK_DIR}/{self.token}/discover'
+
+
+@dataclass(frozen=True)
 class DiscoveredTest:
-    """
-    A test of discover/tests.yaml of a plan.
+    """A test of discover/tests.yaml of a plan."""
 
-    In a plan with several discover phases tmt names a test
-    /<phase>/<name> in the results, but "tmt run tests --name" matches
-    the name without the phase prefix (tmt applies it inside the phase,
-    before adding the prefix).
-    """
-
-    # As in the results
+    # As in the results: /<phase>/<name> in a plan with several discover
+    # phases, <name> in a plan with one
     name: str
     # discover phase of the test
     phase: str = ''
-
-    @property
-    def filter_name(self) -> str:
-        """The name "tmt run tests --name" sees: without the phase prefix."""
-        prefix = f'/{self.phase}/'
-        if self.phase and self.name.startswith(prefix):
-            return self.name[len(prefix) - 1:]
-        return self.name
 
 
 def get_tmt_test_key(name: str) -> str:
@@ -127,32 +151,136 @@ def get_tmt_test_key(name: str) -> str:
     return f'{TMT_TEST_PREFIX}{name}'
 
 
-def has_test_skips(skipped_tests: Iterable[str]) -> bool:
-    return any(
-        rule.startswith(TMT_TEST_PREFIX) and len(rule) > len(TMT_TEST_PREFIX)
-        for rule in skipped_tests
-    )
+def _glob_tokens(pattern: str) -> Tuple[str, ...]:
+    """
+    An fnmatch pattern split into '*', '?', [...] sets and characters,
+    as fnmatch reads it: '[' without a closing ']' is a character.
+    """
+    tokens = []
+    i = 0
+    while i < len(pattern):
+        if pattern[i] == '[':
+            j = i + 1
+            if j < len(pattern) and pattern[j] == '!':
+                j += 1
+            if j < len(pattern) and pattern[j] == ']':
+                j += 1
+            j = pattern.find(']', j)
+            if j != -1:
+                tokens.append(pattern[i:j + 1])
+                i = j + 1
+                continue
+        tokens.append(pattern[i])
+        i += 1
+    return tuple(tokens)
 
 
-def is_tmt_test_skipped(
-    name: str,
-    skipped_tests: Iterable[str],
-    filter_name: Optional[str] = None,
-) -> bool:
+def _token_regex(token: str) -> str:
     """
-    Whether a skip rule matches the test: by the name of the results or
-    by the name without the discover phase prefix (filter_name), so a
-    rule may use either of them.
+    Regex of a token of _glob_tokens(). Only what the re module of
+    Python 3.6 knows: tmt 1.26 of EPEL 8 runs there.
     """
-    keys = {get_tmt_test_key(name)}
-    if filter_name:
-        keys.add(get_tmt_test_key(filter_name))
-    return any(
-        fnmatch.fnmatchcase(key, test)
-        for test in skipped_tests
-        if test.startswith(TMT_TEST_PREFIX)
-        for key in keys
-    )
+    if token == '*':
+        return '.*'
+    if token == '?':
+        return '.'
+    if len(token) > 1:
+        body = token[1:-1]
+        negate = body.startswith('!')
+        if negate:
+            body = body[1:]
+        body = re.sub(r'([\\&~|\[])', r'\\\1', body)
+        if not negate and body.startswith('^'):
+            body = '\\' + body
+        return f'[{"^" if negate else ""}{body}]'
+    return re.escape(token)
+
+
+def _glob_regex(tokens: Iterable[str]) -> str:
+    return ''.join(_token_regex(token) for token in tokens)
+
+
+def _strip_glob_prefix(tokens: Tuple[str, ...], prefix: str) -> Set[Tuple[str, ...]]:
+    """
+    Patterns of the rest of a name: the pattern matches prefix + rest
+    if and only if one of them matches rest.
+    """
+    states = {tokens}
+    for char in prefix:
+        states = {rest for state in states for rest in _glob_step(state, char)}
+    return states
+
+
+def _glob_step(tokens: Tuple[str, ...], char: str) -> Set[Tuple[str, ...]]:
+    if not tokens:
+        return set()
+    head, rest = tokens[0], tokens[1:]
+    if head == '*':
+        # '*' takes the character and stays, or matches nothing
+        return {tokens} | _glob_step(rest, char)
+    if head == char or head == '?' or (
+        len(head) > 1 and re.fullmatch(_token_regex(head), char)
+    ):
+        return {rest}
+    return set()
+
+
+class TmtSkipRules:
+    """
+    The tmt_test_<pattern> rules of skipped_tests (D-9): fnmatch
+    patterns of the test names of the results, /<phase>/<name> in a
+    plan with several discover phases. In such a plan a rule may give
+    the name without the phase prefix too, then it applies in every
+    phase.
+    """
+
+    def __init__(self, skipped_tests: Iterable[str]):
+        self.patterns = sorted({
+            rule[len(TMT_TEST_PREFIX):]
+            for rule in skipped_tests
+            if rule.startswith(TMT_TEST_PREFIX) and len(rule) > len(TMT_TEST_PREFIX)
+        })
+        self._tokens = [_glob_tokens(pattern) for pattern in self.patterns]
+        # One regex for all the rules: fnmatch compiles a pattern per call
+        # and keeps only the last 256 or so
+        self._regex = (
+            re.compile(f'(?s:{"|".join(_glob_regex(t) for t in self._tokens)})\\Z')
+            if self.patterns else None
+        )
+
+    def __bool__(self) -> bool:
+        return bool(self.patterns)
+
+    def match(self, name: str, phase: Optional[str] = None) -> bool:
+        """
+        Whether a rule matches the test name of the results; phase: the
+        discover phase of the test if its plan has several, the name
+        without the /<phase> prefix is matched too.
+        """
+        if self._regex is None:
+            return False
+        if self._regex.match(name):
+            return True
+        prefix = f'/{phase}/'
+        return bool(phase) and name.startswith(prefix) and bool(
+            self._regex.match(name[len(prefix) - 1:])
+        )
+
+    def exclude_regex(self, phase: str, several_phases: bool) -> Optional[str]:
+        """
+        "exclude" of an fmf discover phase for the rules: tmt matches it
+        with re.search() against the name of a test in the phase, which
+        has no phase prefix yet. A rule with the prefix of the phase
+        gives the patterns of the rest of the name, a rule with the
+        prefix of another phase gives none.
+        """
+        patterns = set(self._tokens)
+        if several_phases:
+            for tokens in self._tokens:
+                patterns |= _strip_glob_prefix(tokens, f'/{phase}')
+        if not patterns:
+            return None
+        return f'^(?:{"|".join(sorted(_glob_regex(t) for t in patterns))})$'
 
 
 def parse_os_release(text: str) -> Dict[str, str]:
@@ -224,14 +352,14 @@ def build_tmt_command(
     environment: Optional[Dict[str, str]] = None,
     test_filter: Optional[str] = None,
     feeling_safe: bool = True,
-    run_dir: str = TMT_RUN_DIR,
+    *,
+    run_dir: str,
     timeout: Optional[int] = None,
     discover_only: bool = False,
 ) -> List[str]:
     """
     tmt [--feeling-safe] -c ... run --id DIR -e HOME=/root -e PATH=... --all
-        provision --how local plans --name ^PLAN$ ...
-        [tests --filter FILTER]
+        provision --how local plans --name ^PLAN$ ... [tests --filter FILTER]
 
     --feeling-safe: tmt >= 1.77 refuses "provision --how local" without
     it, tmt 1.26 from EPEL 8 doesn't know it (ALTS-6).
@@ -310,8 +438,102 @@ def find_internal_plans(
     return result
 
 
-def _load_yaml_list(text: str) -> List[dict]:
-    data = yaml.safe_load(text) if text else None
+class _Plain(str):
+    """
+    A plain (unquoted) scalar of YAML as it is written. PyYAML reads YAML
+    1.1, fmf and tmt read YAML 1.2: "yes", "on", "0755", "1:30" or
+    "1_000" are true, 493, 90 and 1000 for one, strings or other numbers
+    for the other.
+    """
+
+
+class _VerbatimLoader(yaml.SafeLoader):
+    """
+    Reads every plain scalar as _Plain, the text written: nothing is
+    converted, so it can be written back as it was and compared as text.
+    """
+
+    yaml_implicit_resolvers: dict = {}
+
+    def construct_verbatim_str(self, node):
+        value = self.construct_scalar(node)
+        return _Plain(value) if node.style is None else value
+
+
+_VerbatimLoader.add_constructor('tag:yaml.org,2002:str', _VerbatimLoader.construct_verbatim_str)
+
+# Strings that read as strings as plain scalars of YAML 1.1 and 1.2
+_PLAIN_SAFE_RE = re.compile(r'[A-Za-z_][A-Za-z0-9_+-]*')
+_PLAIN_KEYWORDS = frozenset((
+    'y', 'n', 'yes', 'no', 'on', 'off', 'true', 'false', 'null',
+))
+
+
+class _VerbatimDumper(yaml.SafeDumper):
+    """
+    Writes a _Plain back as the plain scalar it was and quotes any other
+    string unless both YAML 1.1 and 1.2 read it as a string.
+    """
+
+    yaml_implicit_resolvers: dict = {}
+
+    def represent_plain(self, data):
+        return self.represent_scalar('tag:yaml.org,2002:str', str(data))
+
+    def represent_text(self, data):
+        plain = _PLAIN_SAFE_RE.fullmatch(data) and data.lower() not in _PLAIN_KEYWORDS
+        return self.represent_scalar('tag:yaml.org,2002:str', data, style=None if plain else "'")
+
+
+_VerbatimDumper.add_representer(_Plain, _VerbatimDumper.represent_plain)
+_VerbatimDumper.add_representer(str, _VerbatimDumper.represent_text)
+
+# discover and the keys of fmf that change it: discover+, discover-,
+# discover+<, discover~ ...
+_DISCOVER_KEY_RE = re.compile(r'discover[+\-<~]*')
+
+
+def write_plan_discover(text: str, discover: List[dict]) -> str:
+    """
+    The text of <plan>/main.fmf with the discover phases (read by
+    parse_exported_plans(verbatim=True)) in place of the discover keys
+    it has and "discover+: []": the other keys of the file stay as they
+    are written, line by line. A file with only comments or nothing in
+    it is an empty node for fmf.
+
+    Raises ValueError if the file isn't a block mapping at the top
+    level.
+    """
+    lines = text.splitlines(keepends=True)
+    node = yaml.compose(text, Loader=yaml.SafeLoader)
+    # "---" alone: an empty document
+    if isinstance(node, yaml.ScalarNode) and node.tag == 'tag:yaml.org,2002:null' and not node.value:
+        node = None
+    if node is not None:
+        if not isinstance(node, yaml.MappingNode) or node.flow_style or any(
+            key.start_mark.column for key, _ in node.value
+        ):
+            raise ValueError('it is not a block mapping')
+        starts = [key.start_mark.line for key, _ in node.value] + [len(lines)]
+        dropped = set()
+        for index, (key, _) in enumerate(node.value):
+            if isinstance(key, yaml.ScalarNode) and _DISCOVER_KEY_RE.fullmatch(key.value):
+                dropped.update(range(starts[index], starts[index + 1]))
+        lines = [line for number, line in enumerate(lines) if number not in dropped]
+    kept = ''.join(lines)
+    if kept and not kept.endswith('\n'):
+        kept += '\n'
+    return kept + yaml.dump(
+        {'discover': discover, 'discover+': []},
+        Dumper=_VerbatimDumper,
+        sort_keys=False,
+        allow_unicode=True,
+        width=1 << 30,
+    )
+
+
+def _load_yaml_list(text: str, loader=yaml.SafeLoader) -> List[dict]:
+    data = yaml.load(text, Loader=loader) if text else None
     if not data:
         return []
     if isinstance(data, dict):
@@ -319,8 +541,12 @@ def _load_yaml_list(text: str) -> List[dict]:
     return [item for item in data if isinstance(item, dict)]
 
 
-def parse_exported_plans(text: str) -> List[dict]:
-    return _load_yaml_list(text)
+def parse_exported_plans(text: str, verbatim: bool = False) -> List[dict]:
+    """
+    The plans of "tmt plans export". verbatim: every plain scalar is
+    the text tmt has written (_Plain), not the value PyYAML reads.
+    """
+    return _load_yaml_list(text, _VerbatimLoader if verbatim else yaml.SafeLoader)
 
 
 def read_discovered_tests(text: str) -> List[dict]:
@@ -335,24 +561,76 @@ def read_discovered_tests(text: str) -> List[dict]:
     return data
 
 
-def filter_discovered_tests(
-    text: str, skipped_tests: List[str],
-) -> Tuple[List[dict], List[DiscoveredTest]]:
-    # Preserve the phase entries. tmt 1.26 looks up every phase by name
-    # when resuming a run, even when it has no enabled tests left.
-    raw = read_discovered_tests(text)
-    excluded = []
-    for entry in raw:
-        test = DiscoveredTest(
+def parse_discovered_tests(text: str) -> List[DiscoveredTest]:
+    return [
+        DiscoveredTest(
             entry['name'], entry.get('discover-phase') or entry['discover_phase'],
         )
-        if is_tmt_test_skipped(test.name, skipped_tests, test.filter_name):
-            entry['enabled'] = False
-            excluded.append(test)
-    if not any(entry.get('enabled', True) for entry in raw):
-        # Let tmt finish a zero-test plan directly after discover.
-        return [], excluded
-    return raw, excluded
+        for entry in read_discovered_tests(text)
+    ]
+
+
+def plan_discover_phases(exported_plan: dict) -> List[dict]:
+    """
+    The discover phases of a plan of "tmt plans export", each with its
+    name: tmt names an unnamed phase default-<index>.
+    """
+    discover = exported_plan.get('discover') or []
+    if isinstance(discover, dict):
+        discover = [discover]
+    return [
+        dict(phase, name=phase.get('name') or f'default-{index}')
+        for index, phase in enumerate(discover)
+        if isinstance(phase, dict)
+    ]
+
+
+def result_phase(name: str, phase_names: List[str]) -> Optional[str]:
+    """
+    The discover phase of a test of the results by its /<phase>/ prefix,
+    None in a plan with a single phase: tmt adds no prefix there.
+    """
+    if len(phase_names) < 2:
+        return None
+    return next(
+        (phase for phase in phase_names if name.startswith(f'/{phase}/')),
+        None,
+    )
+
+
+def exclude_from_discover(phases: List[dict], rules: TmtSkipRules) -> List[dict]:
+    """
+    The discover phases of a plan without the tests the rules match:
+    an fmf phase gets an exclude regex, a shell phase loses the tests.
+    tmt applies them in the run that executes the tests, to what that
+    run discovers, phase by phase.
+    """
+    several = len(phases) > 1
+    result = []
+    for phase in phases:
+        phase = dict(phase)
+        name = phase['name']
+        if phase.get('how') == 'fmf':
+            regex = rules.exclude_regex(name, several)
+            if regex:
+                excludes = phase.get('exclude') or []
+                if isinstance(excludes, str):
+                    excludes = [excludes]
+                phase['exclude'] = [*excludes, regex]
+        elif phase.get('how') == 'shell' and isinstance(phase.get('tests'), list):
+            phase['tests'] = [
+                test for test in phase['tests']
+                if not (
+                    isinstance(test, dict)
+                    and isinstance(test.get('name'), str)
+                    and rules.match(
+                        f'/{name}{test["name"]}' if several else test['name'],
+                        name if several else None,
+                    )
+                )
+            ]
+        result.append(phase)
+    return result
 
 
 def read_plan_results(text: str, plan: str) -> List[TmtResult]:

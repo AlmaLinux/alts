@@ -13,6 +13,7 @@ post the very same result. See tests/fixtures/tmt/live/README.md.
 import gzip
 import json
 import os
+import re
 import shlex
 import uuid
 from pathlib import Path
@@ -122,21 +123,37 @@ def live_stage_log(scenario: str) -> str:
 
 
 def real_tmt_command(scenario: str) -> List[str]:
+    """
+    The tmt command of the live run as ALTS gives it now: the live run
+    left the skipped tests out with "tests --name REGEX", ALTS excludes
+    them in the discover phases of the plans since.
+    """
     (line,) = [
         line
         for line in live_stage_log(scenario).splitlines()
         if line.startswith('Command: ')
     ]
-    return shlex.split(line[len('Command: ') :])
+    command = shlex.split(line[len('Command: ') :])
+    if command[-3:-1] == ['tests', '--name']:
+        command = command[:-3]
+    return command
 
 
 def tmt_exec_commands(flow: Flow, discover_only: bool = False) -> List[list]:
+    """
+    The tmt runs ALTS has started, with --id of the live run: ALTS
+    gives every stage run new directories since (TmtDirs).
+    """
     commands = []
     for call in flow.calls('docker'):
         args = call['args']
         if args[0] != 'exec' or 'tmt' not in args or 'run' not in args:
             continue
         command = args[args.index('timeout') :] if 'timeout' in args else []
+        if '--id' in command:
+            run_id = command.index('--id') + 1
+            assert re.fullmatch(r'/var/tmp/tmt/[0-9a-f]{12}/(run|discover)', command[run_id])
+            command[run_id] = f'/var/tmp/tmt/{command[run_id].rsplit("/", 1)[1]}'
         if ('--all' in args) is not discover_only:
             commands.append(command)
     return commands
@@ -189,9 +206,13 @@ def test_live_skipped_tmt_test(flow: Flow):
     payload = component_payload('e2e-plans')
     assert payload['skipped_tests'] == ['tmt_test_/e2e/skipme']
     result = run_live(flow, 'e2e-plans')
+    # The tmt command is the one ALTS ran on the stand, the plan
+    # excludes the test
     (command,) = tmt_exec_commands(flow)
-    assert command == real_tmt_command('e2e-plans')[:-3]
-    # ALTS removed the test from the saved discovery state before resuming tmt.
+    assert command == real_tmt_command('e2e-plans')
+    (tmt_run,) = flow.tmt_runs()
+    (phase,) = flow.plan_file(tmt_run, '/plans/e2e/gating')['discover']
+    assert phase['exclude'] == [r'^(?:/e2e/skipme)$']
     (tmt_run,) = flow.tmt_runs()
     assert tmt_run['executed'] == {
         '/plans/e2e/gating': ['/e2e/pass'],

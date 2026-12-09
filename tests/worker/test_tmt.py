@@ -1,3 +1,4 @@
+import fnmatch
 import re
 from typing import List, Optional
 
@@ -6,20 +7,26 @@ import yaml
 
 from alts.worker.tmt import (
     DiscoveredTest,
+    TmtDirs,
     TmtResult,
+    TmtSkipRules,
     build_distro_context,
     build_tmt_command,
     build_tmt_context,
     count_outcomes,
+    exclude_from_discover,
     extract_step_errors,
-    filter_discovered_tests,
     find_internal_plans,
-    is_tmt_test_skipped,
     make_result_keys,
+    parse_discovered_tests,
+    parse_exported_plans,
+    plan_discover_phases,
+    result_phase,
     parse_os_release,
     parse_step_status,
     read_output_tail,
     read_plan_results,
+    write_plan_discover,
 )
 
 TMT_PATH = 'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'
@@ -79,10 +86,35 @@ TMT_HOME = 'HOME=/root'
     ],
 )
 def test_skip_rule_name_patterns(skipped_tests, selected, excluded):
+    rules = TmtSkipRules(skipped_tests or [])
+    regex = rules.exclude_regex('default-0', several_phases=False)
     for name in selected:
-        assert not is_tmt_test_skipped(name, skipped_tests or [])
+        assert not rules.match(name)
+        assert not regex or not re.search(regex, name)
     for name in excluded:
-        assert is_tmt_test_skipped(name, skipped_tests or [])
+        assert rules.match(name)
+        assert re.search(regex, name)
+
+
+@pytest.mark.parametrize(
+    'pattern',
+    [
+        '/a*b?c', '/x/[!a]', '/x/[]]', '/x/[!]]', '/x/[^a]', '/x/[a-c]*',
+        '/x/[\\]', '/x/[', '/x/a[b', '/x/[&~|]', '*', '/x/**', '/x/*[[]*',
+    ],
+)
+def test_skip_rules_are_fnmatch(pattern: str):
+    """The rules match as fnmatch does, the exclude regex too."""
+    names = [
+        '/x/a', '/x/b', '/x/]', '/x/^', '/x/\\', '/x/[', '/x/a[b', '/x/&',
+        '/x/|', '/x/c-d', '/x/[x', '/aXbYc', '/ab-c', '/x/', '',
+    ]
+    rules = TmtSkipRules([f'tmt_test_{pattern}'])
+    regex = rules.exclude_regex('default-0', several_phases=False)
+    for name in names:
+        expected = fnmatch.fnmatchcase(name, pattern)
+        assert rules.match(name) is expected, name
+        assert bool(re.search(regex, name)) is expected, name
 
 
 @pytest.mark.parametrize(
@@ -144,6 +176,15 @@ def test_build_tmt_context():
     assert ignored == ['distro']
 
 
+def test_tmt_dirs():
+    first, second = TmtDirs.new(), TmtDirs.new()
+    assert first != second
+    dirs = TmtDirs('0123456789ab')
+    assert dirs.tests == '/var/tmp/tmt-tests/0123456789ab'
+    assert dirs.run == '/var/tmp/tmt/0123456789ab/run'
+    assert dirs.discover == '/var/tmp/tmt/0123456789ab/discover'
+
+
 def test_build_tmt_command():
     cmd = build_tmt_command(
         ['/plans/tier1/public', '/plans/others/public'],
@@ -153,6 +194,7 @@ def test_build_tmt_command():
         },
         test_filter='tier: 1',
         feeling_safe=True,
+        run_dir='/var/tmp/tmt/run',
         timeout=5400,
     )
     assert cmd == [
@@ -178,6 +220,7 @@ def test_build_tmt_command_el8():
         ['/plans/tier1/public'],
         {'distro': 'almalinux-8.10,centos-stream-8,rhel-8.10'},
         feeling_safe=False,
+        run_dir='/var/tmp/tmt/run',
     )
     assert cmd == [
         'tmt',
@@ -192,6 +235,19 @@ def test_build_tmt_command_el8():
         assert re.search(cmd[-1], plan)
     assert not re.search(cmd[-1], '/plans/tier1/public-extra')
     assert not re.search(cmd[-1], '/plans/tier1/internal')
+
+
+def test_build_tmt_command_discover_only():
+    cmd = build_tmt_command(
+        ['/plans/tier1/public'], {}, test_filter='tier: 1',
+        run_dir='/var/tmp/tmt/x/discover', discover_only=True,
+    )
+    assert cmd == [
+        'tmt', '--feeling-safe', 'run', '--id', '/var/tmp/tmt/x/discover',
+        '-e', TMT_HOME, '-e', TMT_PATH, 'discover',
+        'plans', '--name', r'^/plans/tier1/public$',
+        'tests', '--filter', 'tier: 1',
+    ]
 
 
 def test_find_internal_plans():
@@ -308,43 +364,205 @@ def test_malformed_results_are_not_zero(text):
 
 
 @pytest.mark.parametrize('phase_key', ['discover-phase', 'discover_phase'])
-def test_skip_duplicate_name_in_only_one_phase(phase_key):
-    raw = [
+def test_parse_discovered_tests(phase_key):
+    text = yaml.safe_dump([
         {'name': f'/{phase}/same', phase_key: phase, 'serial-number': index}
         for index, phase in enumerate(('one', 'two'), 1)
+    ])
+    assert parse_discovered_tests(text) == [
+        DiscoveredTest('/one/same', 'one'), DiscoveredTest('/two/same', 'two'),
     ]
-    state, skipped = filter_discovered_tests(yaml.safe_dump(raw), ['tmt_test_/one/same'])
-    assert state == [dict(raw[0], enabled=False), raw[1]]
-    assert skipped == [DiscoveredTest('/one/same', 'one')]
-    state, skipped = filter_discovered_tests(yaml.safe_dump(raw), ['tmt_test_/same'])
-    assert state == []
-    assert len(skipped) == 2
+    assert parse_discovered_tests('[]') == []
+    with pytest.raises(ValueError):
+        parse_discovered_tests('- name: /a')
 
 
 @pytest.mark.parametrize(
-    'test, filter_name',
+    'exported, phases',
     [
-        pytest.param(DiscoveredTest('/Sanity/a'), '/Sanity/a', id='no-phase'),
-        # A single discover phase: tmt doesn't add the prefix
+        pytest.param({'name': '/p'}, [], id='no-discover'),
         pytest.param(
-            DiscoveredTest('/Sanity/a', 'default-0'),
-            '/Sanity/a',
+            {'discover': {'how': 'fmf'}},
+            [{'how': 'fmf', 'name': 'default-0'}],
             id='single-phase',
         ),
         pytest.param(
-            DiscoveredTest('/cups-public/Sanity/a', 'cups-public'),
-            '/Sanity/a',
-            id='phase-prefix',
-        ),
-        pytest.param(
-            DiscoveredTest('/cups-publicity/a', 'cups-public'),
-            '/cups-publicity/a',
-            id='not-a-whole-segment',
+            {'discover': [{'how': 'fmf', 'name': 'a'}, {'how': 'shell'}]},
+            [{'how': 'fmf', 'name': 'a'}, {'how': 'shell', 'name': 'default-1'}],
+            id='several-phases',
         ),
     ],
 )
-def test_discovered_test_filter_name(test: DiscoveredTest, filter_name: str):
-    assert test.filter_name == filter_name
+def test_plan_discover_phases(exported, phases):
+    assert plan_discover_phases(exported) == phases
+
+
+def test_result_phase():
+    assert result_phase('/one/x', ['one']) is None
+    assert result_phase('/one/x', ['one', 'one-two']) == 'one'
+    assert result_phase('/one-two/x', ['one', 'one-two']) == 'one-two'
+    assert result_phase('/three/x', ['one', 'two']) is None
+
+
+def excluded_tests(phases, skipped_tests, tests):
+    """
+    Which of the tests {phase: [name without the prefix]} tmt leaves out
+    with the discover of exclude_from_discover(), as /<phase>/<name> in
+    a plan with several phases.
+    """
+    discover = exclude_from_discover(plan_discover_phases({'discover': phases}),
+                                     TmtSkipRules(skipped_tests))
+    several = len(discover) > 1
+    result = []
+    for phase in discover:
+        for name in tests.get(phase['name'], []):
+            if phase['how'] == 'shell':
+                left_out = name not in [test['name'] for test in phase['tests']]
+            else:
+                left_out = any(re.search(regex, name) for regex in phase.get('exclude', []))
+            if left_out:
+                result.append(f'/{phase["name"]}{name}' if several else name)
+    return result
+
+
+def test_rule_with_phase_prefix_stays_in_its_phase():
+    """
+    The same name in two phases: a rule with the prefix of one phase
+    leaves out the test of that phase only, a rule without the prefix
+    both.
+    """
+    phases = [{'name': 'one', 'how': 'fmf'}, {'name': 'two', 'how': 'fmf'}]
+    tests = {'one': ['/same', '/other'], 'two': ['/same']}
+    assert excluded_tests(phases, ['tmt_test_/one/same'], tests) == ['/one/same']
+    assert excluded_tests(phases, ['tmt_test_/same'], tests) == ['/one/same', '/two/same']
+    assert excluded_tests(phases, ['tmt_test_/*/same'], tests) == ['/one/same', '/two/same']
+    assert excluded_tests(phases, ['tmt_test_/o*r'], tests) == ['/one/other']
+
+
+def test_single_phase_plan_keeps_the_full_name():
+    """
+    tmt adds no prefix in a plan with one discover phase, even if the
+    names of its tests start with the name of the phase.
+    """
+    phases = [{'name': 'tests', 'how': 'fmf'}]
+    tests = {'tests': ['/tests/smoke', '/smoke']}
+    assert excluded_tests(phases, ['tmt_test_/tests/smoke'], tests) == ['/tests/smoke']
+    assert excluded_tests(phases, ['tmt_test_/smoke'], tests) == ['/smoke']
+
+
+EXPORTED_PLAN = """
+- name: /plans/flags
+  environment:
+    FLAG: yes
+    MODE: 0755
+    QUOTED: 'no'
+  discover:
+    how: fmf
+    filter: 'tier: 1'
+    test:
+    - on
+    dist-git-source: true
+"""
+
+
+def test_parse_exported_plans_verbatim():
+    """
+    Verbatim, every plain scalar is the text tmt has written (YAML 1.2
+    reads "yes" as a string, PyYAML as true).
+    """
+    (plan,) = parse_exported_plans(EXPORTED_PLAN)
+    assert plan['environment'] == {'FLAG': True, 'MODE': 493, 'QUOTED': 'no'}
+    (plan,) = parse_exported_plans(EXPORTED_PLAN, verbatim=True)
+    assert plan['environment'] == {'FLAG': 'yes', 'MODE': '0755', 'QUOTED': 'no'}
+    assert plan['discover']['dist-git-source'] == 'true'
+
+
+def test_write_plan_discover():
+    """
+    The discover keys of main.fmf give way to the phases, written back
+    as tmt has written them; the other lines stay as they are.
+    """
+    (plan,) = parse_exported_plans(EXPORTED_PLAN, verbatim=True)
+    discover = [dict(plan['discover'], name='default-0', exclude=['^(?:/yes)$'])]
+    text = write_plan_discover(
+        'summary: flags\n'
+        'environment:\n'
+        '  FLAG: yes\n'
+        'discover:\n'
+        '  how: fmf\n'
+        'discover+<:\n'
+        '  - how: shell\n'
+        'execute:\n'
+        '  how: tmt\n'
+        'discover-: {}',
+        discover,
+    )
+    assert text == (
+        'summary: flags\n'
+        'environment:\n'
+        '  FLAG: yes\n'
+        'execute:\n'
+        '  how: tmt\n'
+        'discover:\n'
+        '- how: fmf\n'
+        "  filter: 'tier: 1'\n"
+        '  test:\n'
+        '  - on\n'
+        '  dist-git-source: true\n'
+        '  name: default-0\n'
+        '  exclude:\n'
+        "  - '^(?:/yes)$'\n"
+        'discover+: []\n'
+    )
+    assert yaml.safe_load(text)['discover'] == [
+        dict(discover[0], test=[True], **{'dist-git-source': True}),
+    ]
+
+
+@pytest.mark.parametrize('text', ['', '# nothing here\n', '---\n# nothing\n', '# no newline'])
+def test_write_plan_discover_empty_node(text: str):
+    discover = [{'how': 'fmf', 'name': 'default-0', 'exclude': ['^(?:/a)$']}]
+    written = write_plan_discover(text, discover)
+    assert written.startswith(text)
+    assert yaml.safe_load(written) == {'discover': discover, 'discover+': []}
+
+
+@pytest.mark.parametrize('text', ['- a\n', '{a: 1}\n', '  a: 1\n  b: 2\n', 'a\n'])
+def test_write_plan_discover_needs_a_block_mapping(text: str):
+    with pytest.raises(ValueError):
+        write_plan_discover(text, [{'how': 'fmf'}])
+
+
+@pytest.mark.parametrize('value', ['yes', 'No', 'ON', 'null', '1', '0755', '1:30', '1e3', '', 'a: b', '~'])
+def test_written_strings_stay_strings(value: str):
+    """Not a plain scalar: the string reads as a string in YAML 1.1 and 1.2."""
+    text = write_plan_discover('', [{'how': 'fmf', 'test': [value]}])
+    assert f"- '{value}'" in text
+    assert yaml.safe_load(text)['discover'][0]['test'] == [value]
+
+
+def test_exclude_from_discover_phases():
+    """
+    An fmf phase keeps its exclude and gets one regex more, a shell
+    phase loses the tests, other phases stay as they are.
+    """
+    phases = plan_discover_phases({'discover': [
+        {'name': 'f', 'how': 'fmf', 'exclude': '^/old$'},
+        {'name': 's', 'how': 'shell', 'tests': [
+            {'name': '/x', 'test': 'true'}, {'name': '/y', 'test': 'true'},
+        ]},
+        {'name': 'o', 'how': 'other'},
+    ]})
+    discover = exclude_from_discover(phases, TmtSkipRules(['tmt_test_/s/x', 'tmt_test_/f/z']))
+    assert discover == [
+        {'name': 'f', 'how': 'fmf', 'exclude': [
+            '^/old$', r'^(?:/f/z|/s/x|/z)$',
+        ]},
+        {'name': 's', 'how': 'shell', 'tests': [{'name': '/y', 'test': 'true'}]},
+        {'name': 'o', 'how': 'other'},
+    ]
+    assert phases[0]['exclude'] == '^/old$'
+    assert exclude_from_discover(phases, TmtSkipRules([])) == phases
 
 
 # cups: the tier1 plan has two discover phases
@@ -411,16 +629,22 @@ def test_skip_rules_with_phase_prefix(
 ):
     """
     A skip rule matches a test of a plan with several discover phases by
-    the name of the results (/<phase>/<name>) and by the name without
-    the prefix, which "tmt run tests --name" matches: the test is left
-    out of the run in both cases.
+    the name of the results (/<phase>/<name>) or by the name without
+    the prefix: the test is left out of its phase in both cases, the
+    tests of the other phase stay.
     """
     state = yaml.safe_dump([
         {'name': test.name, 'discover-phase': test.phase}
         for test in CUPS_DISCOVERED
     ])
-    _, matches = filter_discovered_tests(state, skipped_tests)
-    assert [test.name for test in matches] == excluded
+    discovered = parse_discovered_tests(state)
+    rules = TmtSkipRules(skipped_tests)
+    assert [test.name for test in discovered if rules.match(test.name, test.phase)] == excluded
+    tests = {}
+    for test in discovered:
+        tests.setdefault(test.phase, []).append(test.name[len(test.phase) + 1:])
+    phases = [{'name': 'cups-public', 'how': 'fmf'}, {'name': 'cups-filters-public', 'how': 'fmf'}]
+    assert sorted(excluded_tests(phases, skipped_tests, tests)) == sorted(excluded)
 
 
 def test_make_result_keys():

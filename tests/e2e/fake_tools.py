@@ -10,8 +10,9 @@ tools are fake:
 - docker exec emulates the commands ALTS runs in the container, tmt
   included: the fake tmt takes the tests of a plan from the scenario
   results (real tmt results.yaml files), selects them with the plan and
-  test regexes of its command line the way tmt does, and writes
-  results.yaml and output.txt like tmt;
+  test regexes of its command line and the discover phases of
+  <plan>/main.fmf in the tree the way tmt does, and writes results.yaml
+  and output.txt like tmt;
 - every call is appended to <state>/calls.jsonl.
 
 Environment: FAKE_ALTS_STATE (state directory), FAKE_ALTS_SCENARIO
@@ -263,6 +264,9 @@ def docker(args):
         if not src_path.exists():
             out(stderr=f'Error: No such file or directory: {src}\n', code=1)
         dst_path.parent.mkdir(parents=True, exist_ok=True)
+        if dst_path.is_dir():
+            # docker cp puts the source into an existing directory
+            dst_path = dst_path / src_path.name
         if src_path.is_dir():
             shutil.copytree(src_path, dst_path)
         else:
@@ -358,6 +362,66 @@ def split_phase(plan, test_name):
     return phases[0], test_name
 
 
+PLAN_FILES = {}
+
+
+def plan_override(name, workdir, plan):
+    """
+    <plan>/main.fmf of the tree tmt runs in: the data of the plan node
+    there override what the other files of the tree give it (fmf reads
+    the deepest directory of a node last). None if there is none.
+    """
+    path = in_fs(name, workdir) / plan.lstrip('/') / 'main.fmf'
+    if path not in PLAN_FILES:
+        PLAN_FILES[path] = yaml.safe_load(path.read_text()) if path.is_file() else None
+    return PLAN_FILES[path]
+
+
+def discover_phases(discover):
+    phases = discover if isinstance(discover, list) else [discover]
+    return [
+        dict(phase, name=phase.get('name') or f'default-{i}')
+        for i, phase in enumerate(phases or [])
+    ]
+
+
+def exported_plan(name, workdir, plan):
+    """
+    "tmt plans export" of a plan: the scenario plans_export, the discover
+    of <plan>/main.fmf if the tree has one. adjust_discover: {<plan>:
+    <phase>} of the scenario is an adjust rule of the plan that adds a
+    phase under the context of the run: tmt applies it to the data of the
+    tree, the export of the scenario has it already.
+    """
+    override = plan_override(name, workdir, plan['name'])
+    if override is None:
+        return plan
+    discover = discover_phases(override['discover'])
+    extra = scenario().get('adjust_discover', {}).get(plan['name'])
+    if extra:
+        discover.append(extra)
+    return dict(plan, discover=discover)
+
+
+def excluded_by_tree(name, workdir, plan, test_name):
+    """
+    The test is left out by its discover phase in <plan>/main.fmf: fmf
+    phases drop the tests their exclude regexes find in the name without
+    the phase prefix, shell phases run the tests they list.
+    """
+    override = plan_override(name, workdir, plan)
+    if override is None:
+        return False
+    phase_name, test = split_phase(plan, test_name)
+    for phase in discover_phases(override['discover']):
+        if phase['name'] != phase_name:
+            continue
+        if phase.get('how') == 'shell':
+            return test not in [item['name'] for item in phase.get('tests') or []]
+        return any(re.search(regex, test) for regex in phase.get('exclude') or [])
+    raise AssertionError(f'{plan} has no phase {phase_name} in {workdir}')
+
+
 def tmt(name, config, args, workdir):
     if args == ['--help']:
         out(config['tmt_help'])
@@ -373,7 +437,8 @@ def tmt(name, config, args, workdir):
         args = args[2:]
     if args[:2] == ['plans', 'export']:
         exported = [
-            plan for plan in scenario().get('plans_export', [])
+            exported_plan(name, workdir, plan)
+            for plan in scenario().get('plans_export', [])
             if any(re.search(regex, plan['name']) for regex in args[4:])
         ]
         out(yaml.safe_dump(exported))
@@ -432,30 +497,47 @@ def tmt(name, config, args, workdir):
             executed[plan] = []
             # tmt stops there, later plans don't run (tmt 1.78)
             break
+        plan_dir = in_fs(name, run_id) / plan.lstrip('/')
+        state = plan_dir / 'discover' / 'tests.yaml'
+        step = plan_dir / 'discover' / 'step.yaml'
+        if step.is_file() and yaml.safe_load(step.read_text())['status'] == 'done':
+            # The run directory has the plan done already: tmt repeats
+            # no step of it, neither discover nor execute, and reports
+            # the old results again
+            executed[plan] = []
+            old = plan_dir / 'execute' / 'results.yaml'
+            if old.is_file() and not discover_only:
+                outcomes.extend(
+                    result['result']
+                    for result in yaml.safe_load(old.read_text()) or []
+                )
+            continue
+        # late_tests: {<plan>: [<test>]} of the scenario are tests the
+        # first discovery of the plan in the container doesn't see yet,
+        # like a test committed to the repository of a phase after it
+        late = scenario().get('late_tests', {}).get(plan, [])
+        first = plan not in config.setdefault('discovered', [])
+        config['discovered'].append(plan)
+        save_config(name, config)
         tests = [
             test for test in plan_tests(plan)
             if all(
                 re.search(regex, split_phase(plan, test['name'])[1])
                 for regex in test_regexes
             )
+            and not excluded_by_tree(name, workdir, plan, test['name'])
+            and not (first and test['name'] in late)
         ]
-        plan_dir = in_fs(name, run_id) / plan.lstrip('/')
-        state = plan_dir / 'discover' / 'tests.yaml'
-        if state.is_file() and not discover_only:
-            selected = {test['name'] for test in yaml.safe_load(state.read_text())
-                        if test.get('enabled', True)}
-            tests = [test for test in tests if test['name'] in selected]
-        else:
-            phase_key = (
-                'discover-phase' if '--feeling-safe' in config['tmt_help']
-                else 'discover_phase'
-            )
-            write_step_status(plan_dir, 'done')
-            state.write_text(yaml.safe_dump([
-                {'name': test['name'], 'path': test['name'],
-                 phase_key: split_phase(plan, test['name'])[0]}
-                for test in tests
-            ]))
+        phase_key = (
+            'discover-phase' if '--feeling-safe' in config['tmt_help']
+            else 'discover_phase'
+        )
+        write_step_status(plan_dir, 'done')
+        state.write_text(yaml.safe_dump([
+            {'name': test['name'], 'path': test['name'],
+             phase_key: split_phase(plan, test['name'])[0]}
+            for test in tests
+        ]))
         if discover_only:
             continue
         if tests:
@@ -470,7 +552,7 @@ def tmt(name, config, args, workdir):
             if not config['running']:
                 write_step_status(plan_dir, 'todo', 'execute')
     log_call(
-        'tmt', args, workdir=workdir, context=context,
+        'tmt', args, workdir=workdir, run_id=run_id, context=context,
         environment=environment, feeling_safe=feeling_safe,
         plan_regexes=plan_regexes, test_regexes=test_regexes,
         test_filters=test_filters, discover_only=discover_only,
