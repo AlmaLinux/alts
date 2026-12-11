@@ -1332,3 +1332,55 @@ def test_copy_tmt_run_ignores_permissions_and_special_files(tmp_path, monkeypatc
     assert not (dest / 'backup-http_ca/directory-hash/002c0b4f.0').is_symlink()
     assert not (dest / 'execute/socket-or-pipe').exists()
     assert not (tmp_path / 'outside').exists()
+
+
+def test_copy_tmt_run_restores_hard_links(tmp_path, monkeypatch):
+    runner = SimpleNamespace(env_name='stopped-container')
+
+    def member(name, contents=None, link=None):
+        info = tarfile.TarInfo(name)
+        if link is not None:
+            info.type = tarfile.LNKTYPE
+            info.linkname = link
+        elif contents is None:
+            info.type = tarfile.FIFOTYPE
+        else:
+            info.size = len(contents)
+        return info, io.BytesIO(contents) if contents else None
+
+    def docker_cp(args, *, stdout):
+        with tarfile.open(fileobj=stdout, mode='w') as archive:
+            for info, data in (
+                # docker cp names the second name of a file a hard link
+                member('./data/output.txt', b'test output\n'),
+                member('./data/output-hardlink.txt', link='./data/output.txt'),
+                # the file comes after the link to it
+                member('./data/early-link.txt', link='./data/late.txt'),
+                member('./data/late.txt', b'late\n'),
+                # links to what isn't a restored file of the run
+                member('./data/fifo'),
+                member('./data/link-to-fifo', link='./data/fifo'),
+                member('./data/link-to-missing', link='./data/missing.txt'),
+                member('./data/link-up', link='../outside'),
+                member('./data/link-absolute', link=str(tmp_path / 'host.txt')),
+                member('../escape', link='./data/output.txt'),
+            ):
+                archive.addfile(info, data)
+        return nullcontext(SimpleNamespace(
+            communicate=lambda: (None, b''), returncode=0,
+        ))
+
+    (tmp_path / 'host.txt').write_text('host file\n')
+    docker = Mock()
+    docker.popen.side_effect = docker_cp
+    monkeypatch.setattr(docker_runner, 'local', {'docker': docker})
+    dest = tmp_path / 'results'
+    assert DockerRunner.copy_from_env(runner, '/var/tmp/tmt/run', str(dest)) == (0, '', '')
+    data = dest / 'data'
+    assert (data / 'output.txt').read_text() == 'test output\n'
+    assert (data / 'output-hardlink.txt').read_text() == 'test output\n'
+    assert (data / 'early-link.txt').read_text() == 'late\n'
+    assert sorted(path.name for path in data.iterdir()) == [
+        'early-link.txt', 'late.txt', 'output-hardlink.txt', 'output.txt',
+    ]
+    assert sorted(path.name for path in tmp_path.iterdir()) == ['host.txt', 'results']

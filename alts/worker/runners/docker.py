@@ -440,7 +440,10 @@ class DockerRunner(BaseRunner):
         # containers. Restore only directories and regular files, with
         # local permissions. A test's read-only backup or special files
         # must not prevent us from reading the tmt results and logs.
+        # A hard link becomes a copy of the regular file it links to.
         destination = Path(local_path)
+        files = {}
+        links = []
         try:
             with tempfile.TemporaryFile() as archive:
                 with local['docker'].popen(
@@ -466,6 +469,14 @@ class DockerRunner(BaseRunner):
                             with contents.extractfile(member) as source:
                                 with target.open('wb') as output:
                                     shutil.copyfileobj(source, output)
+                            files[relative] = target
+                        elif member.islnk():
+                            links.append((target, Path(member.linkname)))
+                # After the loop: the file a link names may come later
+                for target, linked in links:
+                    if linked in files:
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copyfile(files[linked], target)
         except (OSError, tarfile.TarError) as exc:
             return 1, '', str(exc)
         return 0, '', stderr
