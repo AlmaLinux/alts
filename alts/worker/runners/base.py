@@ -1597,7 +1597,7 @@ class BaseRunner(object):
         remote_path: str,
         local_path: str,
     ) -> Tuple[int, str, str]:
-        """Copies a file or a directory from the environment."""
+        """Copies a directory from the environment to a new local directory."""
         raise NotImplementedError
 
     def is_env_running(self) -> bool:
@@ -1907,12 +1907,13 @@ class BaseRunner(object):
                 continue
             output = ''
             output_log = get_output_log(result)
-            if output_log:
+            relative = Path(output_log) if output_log else None
+            if relative and not relative.is_absolute() and '..' not in relative.parts:
                 output_path = Path(
                     local_run_dir,
                     result.plan.lstrip('/'),
                     'execute',
-                    output_log,
+                    relative,
                 )
                 if output_path.is_file():
                     output = output_path.read_text(errors='replace')
@@ -2111,7 +2112,6 @@ class BaseRunner(object):
                 'probably a test rebooted it'
             )
 
-        # A new directory too: docker cp puts the run into an existing one
         local_run_dir = Path(self._work_dir, 'tmt_run', dirs.token)
         local_run_dir.parent.mkdir(parents=True, exist_ok=True)
         exit_code, _, stderr = self.copy_from_env(dirs.run, str(local_run_dir))

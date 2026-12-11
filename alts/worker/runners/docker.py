@@ -7,6 +7,9 @@
 import json
 import os
 import re
+import shutil
+import tarfile
+import tempfile
 from pathlib import Path
 from typing import (
     Callable,
@@ -433,11 +436,50 @@ class DockerRunner(BaseRunner):
         remote_path: str,
         local_path: str,
     ) -> Tuple[int, str, str]:
-        # docker cp works with a stopped container too
-        return local['docker'].run(
-            ['cp', f'{self.env_name}:{remote_path}', local_path],
-            retcode=None,
-        )
+        # Stream the archive from Docker, which also works for stopped
+        # containers. Restore only directories and regular files, with
+        # local permissions. A test's read-only backup or special files
+        # must not prevent us from reading the tmt results and logs.
+        # A hard link becomes a copy of the regular file it links to.
+        destination = Path(local_path)
+        files = {}
+        links = []
+        try:
+            with tempfile.TemporaryFile() as archive:
+                with local['docker'].popen(
+                    ['cp', f'{self.env_name}:{remote_path}/.', '-'], stdout=archive,
+                ) as copied:
+                    _, stderr_bytes = copied.communicate()
+                stderr = stderr_bytes.decode(errors='replace')
+                if copied.returncode:
+                    return copied.returncode, '', stderr
+
+                archive.seek(0)
+                with tarfile.open(fileobj=archive, mode='r:') as contents:
+                    destination.mkdir()
+                    for member in contents:
+                        relative = Path(member.name)
+                        if relative.is_absolute() or '..' in relative.parts:
+                            continue
+                        target = destination / relative
+                        if member.isdir():
+                            target.mkdir(parents=True, exist_ok=True)
+                        elif member.isreg():
+                            target.parent.mkdir(parents=True, exist_ok=True)
+                            with contents.extractfile(member) as source:
+                                with target.open('wb') as output:
+                                    shutil.copyfileobj(source, output)
+                            files[relative] = target
+                        elif member.islnk():
+                            links.append((target, Path(member.linkname)))
+                # After the loop: the file a link names may come later
+                for target, linked in links:
+                    if linked in files:
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copyfile(files[linked], target)
+        except (OSError, tarfile.TarError) as exc:
+            return 1, '', str(exc)
+        return 0, '', stderr
 
     def is_env_running(self) -> bool:
         exit_code, stdout, _ = local['docker'].run(
