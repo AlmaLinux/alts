@@ -27,6 +27,7 @@ import os
 import re
 import shutil
 import sys
+import tarfile
 from pathlib import Path
 
 import yaml
@@ -263,6 +264,12 @@ def docker(args):
             src_path, dst_path = Path(src), in_fs(name, path)
         if not src_path.exists():
             out(stderr=f'Error: No such file or directory: {src}\n', code=1)
+        if dst == '-':
+            with tarfile.open(fileobj=sys.stdout.buffer, mode='w|') as archive:
+                archive.add(src_path, arcname='.')
+            out()
+        if ':' in src and (STATE / 'read_only_backup').exists():
+            out(stderr='symlinkat backup-http_ca/directory-hash/002c0b4f.0: permission denied', code=1)
         dst_path.parent.mkdir(parents=True, exist_ok=True)
         if dst_path.is_dir():
             # docker cp puts the source into an existing directory
@@ -617,6 +624,11 @@ def write_results(name, config, plan_dir, tests, plan):
         if test['name'] == reboot:
             config['running'] = False
             save_config(name, config)
+    if (STATE / 'read_only_backup').exists():
+        backup = execute / 'data' / 'backup-http_ca' / 'directory-hash'
+        backup.mkdir(parents=True, exist_ok=True)
+        (backup / '002c0b4f.0').symlink_to('GlobalSign_Root_R46.pem')
+        backup.chmod(0o555)
     (execute / 'results.yaml').write_text(yaml.safe_dump(results))
     return results
 

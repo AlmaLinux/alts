@@ -106,11 +106,9 @@ class TmtResult:
 class TmtDirs:
     """
     Directories of one run of the tmt stage in the environment, new for
-    every run: tmt doesn't repeat the steps a run directory has done
-    and reports its old results again, "docker cp" puts the tests into
-    an existing directory instead of replacing it. A stage run again in
-    the same environment (a retry, an environment kept for debugging)
-    or another one beside it doesn't see them.
+    every run: tmt reuses finished steps and their old results in an
+    existing run directory. A stage run again in the same environment
+    or another one beside it doesn't see those results.
     """
 
     token: str

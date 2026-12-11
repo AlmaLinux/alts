@@ -370,7 +370,13 @@ def test_grep_component_task(flow: Flow):
     assert normalize(result) == json.loads(expected_file.read_text())
 
 
-def test_direct_pulp_upload_preserves_tmt_and_worker_logs(flow: Flow):
+@pytest.mark.parametrize('read_only_backup', [False, True])
+def test_direct_pulp_upload_preserves_tmt_and_worker_logs(
+    flow: Flow, read_only_backup: bool,
+):
+    if read_only_backup:
+        flow.state.mkdir()
+        (flow.state / 'read_only_backup').touch()
     uploaded = {}
 
     def create(self, file, *, size, sha256, _headers, _request_timeout):
@@ -397,7 +403,10 @@ def test_direct_pulp_upload_preserves_tmt_and_worker_logs(flow: Flow):
     assert {item['type'] for item in result['logs']} == {'test_log'}
     tmt_log = f'tmt_test__Sanity_smoke-test_{flow.task_id}.log'
     worker_log = f'alts-{flow.task_id}-x86_64.log'
+    assert result['tmt_tests']['success'] is True
+    assert result['tmt']['tmt_test_/Sanity/smoke-test']['success'] is True
     assert 'Result: pass' in uploaded[tmt_log][1]
+    assert ':: [   PASS   ] :: RESULT: /Sanity/smoke-test' in uploaded[tmt_log][1]
     assert 'Running tmt tests' in uploaded[worker_log][1]
 
 

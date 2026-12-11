@@ -1,8 +1,13 @@
 import ast
+import io
 import json
 import re
+import tarfile
+from contextlib import nullcontext
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Dict, List, Optional, Tuple
+from unittest.mock import Mock
 
 import pytest
 import yaml
@@ -1282,3 +1287,48 @@ def test_tmt_build_rpm_identity(tmp_path, monkeypatch, scenario):
         assert multilib in error
     if scenario == 'dnf-error':
         assert 'unsatisfied dependency' in error
+
+
+def test_copy_tmt_run_ignores_permissions_and_special_files(tmp_path, monkeypatch):
+    runner = SimpleNamespace(env_name='stopped-container')
+
+    def docker_cp(args, *, stdout):
+        assert args == ['cp', 'stopped-container:/var/tmp/tmt/run/.', '-']
+        with tarfile.open(fileobj=stdout, mode='w') as archive:
+            directory = tarfile.TarInfo('backup-http_ca/directory-hash')
+            directory.type = tarfile.DIRTYPE
+            directory.mode = 0o555
+            archive.addfile(directory)
+
+            symlink = tarfile.TarInfo(f'{directory.name}/002c0b4f.0')
+            symlink.type = tarfile.SYMTYPE
+            symlink.linkname = 'GlobalSign_Root_R46.pem'
+            archive.addfile(symlink)
+
+            fifo = tarfile.TarInfo('execute/socket-or-pipe')
+            fifo.type = tarfile.FIFOTYPE
+            archive.addfile(fifo)
+
+            for name in ('execute/data/test/output.txt', f'{directory.name}/certificate.pem', '../outside'):
+                contents = b'test output\n'
+                log = tarfile.TarInfo(name)
+                log.mode = 0
+                log.size = len(contents)
+                archive.addfile(log, io.BytesIO(contents))
+        return nullcontext(SimpleNamespace(
+            communicate=lambda: (None, b''), returncode=0,
+        ))
+
+    docker = Mock()
+    docker.run.return_value = (1, '', 'symlinkat: permission denied')
+    docker.popen.side_effect = docker_cp
+    monkeypatch.setattr(docker_runner, 'local', {'docker': docker})
+    dest = tmp_path / 'results'
+    assert DockerRunner.copy_from_env(runner, '/var/tmp/tmt/run', str(dest)) == (0, '', '')
+    assert (dest / 'execute/data/test/output.txt').read_text() == 'test output\n'
+    assert (dest / 'execute/data/test/output.txt').stat().st_mode & 0o400
+    assert (dest / 'backup-http_ca/directory-hash').stat().st_mode & 0o200
+    assert (dest / 'backup-http_ca/directory-hash/certificate.pem').is_file()
+    assert not (dest / 'backup-http_ca/directory-hash/002c0b4f.0').is_symlink()
+    assert not (dest / 'execute/socket-or-pipe').exists()
+    assert not (tmp_path / 'outside').exists()
