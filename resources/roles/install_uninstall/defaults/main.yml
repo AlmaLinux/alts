@@ -8,11 +8,16 @@ force_install_pkgs:
   - "389-ds-base-tests"
   - "cockpit-docker"
   - "cockpit-kubernetes"
-# Packages that are not modular themselves, but provide a name owned by a
-# modular stream (e.g. percona-server-shared provides mysql-libs, which belongs
-# to mysql:8.0). libdnf applies modular filtering by Provides, so such packages
-# are hidden in build repos until those repos are marked module_hotfixes=1.
+# Packages that EL8 dnf hides or refuses in build repos until those repos are
+# marked module_hotfixes=1:
+# - non-modular packages that provide a name owned by a modular stream (e.g.
+#   percona-server-shared provides mysql-libs, which belongs to mysql:8.0);
+#   libdnf applies modular filtering by Provides;
+# - modular packages listed in filter.rpms of their module (e.g. Judy-devel in
+#   mariadb), which are not module artifacts but still carry a modularitylabel
+#   ("No available modular metadata for modular package").
 module_hotfixes_pkg_patterns:
   - "^MariaDB"
   - "^percona-"
   - "^mysql-community-"
+  - "^Judy-devel(-[0-9]|$)"
