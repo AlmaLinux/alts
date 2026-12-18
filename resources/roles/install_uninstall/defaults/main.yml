@@ -1,4 +1,8 @@
 ---
+# Amazon Linux 1 reports its release year (2011..2018) as the major version;
+# treat it as the EL6-era (yum) distribution it is.
+amazon_linux_1: "{{ ansible_facts.distribution == 'Amazon' and ansible_facts.distribution_major_version | int in range(2011, 2019) }}"
+el_major_version: "{{ 6 if amazon_linux_1 | bool else ansible_facts.distribution_major_version | int }}"
 dnf_download_utils_pkg: "dnf-utils"
 yum_download_utils_pkg: "yum-utils"
 force_install_pkgs:

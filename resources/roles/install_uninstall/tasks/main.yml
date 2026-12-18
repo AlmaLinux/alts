@@ -31,7 +31,7 @@
     default_dnf_args:
       allow_downgrade: true
       lock_timeout: 300
-    extra_dnf_args: "{{ { 'allowerasing': true } if ansible_facts.distribution_major_version | int >= 8 else {} }}"
+    extra_dnf_args: "{{ { 'allowerasing': true } if el_major_version | int >= 8 else {} }}"
   tags:
     - install_package
 
@@ -211,7 +211,7 @@
 
 - name: Ensure download utilities are installed
   ansible.builtin.package:
-    name: "{{ yum_download_utils_pkg if ansible_facts.distribution_major_version | int <= 7 else dnf_download_utils_pkg }}"
+    name: "{{ yum_download_utils_pkg if el_major_version | int <= 7 else dnf_download_utils_pkg }}"
     state: present
   register: pkg_mgr_result
   until: pkg_mgr_retry_done | bool
@@ -239,7 +239,7 @@
       ansible.builtin.shell:
         cmd: >-
           {{ 'yumdownloader --destdir=/tmp/force_install'
-          if ansible_facts.distribution_major_version | int <= 7
+          if el_major_version | int <= 7
           else 'dnf download --destdir=/tmp/force_install' }}
           {{ pkg_name }}
       register: pkg_mgr_result

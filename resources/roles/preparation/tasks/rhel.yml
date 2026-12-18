@@ -24,7 +24,7 @@
 - name: Re-define procps package name
   set_fact:
     procps_pkg: "procps-ng"
-  when: "ansible_facts.os_family == 'RedHat' and ansible_facts.distribution_major_version | int > 6"
+  when: "ansible_facts.os_family == 'RedHat' and el_major_version | int > 6"
 
 - name: Set list of additional packages to install
   set_fact:
@@ -39,14 +39,23 @@
     pip_packages:
       - python3-pip
       - python3-setuptools
-  when: "ansible_facts.os_family == 'RedHat' and ansible_facts.distribution_major_version | int >= 8"
+  when: "ansible_facts.os_family == 'RedHat' and el_major_version | int >= 8"
 
 - name: Set list of pip packages to install for version lower than 8
   set_fact:
     pip_packages:
       - python-pip
       - python-setuptools
-  when: "ansible_facts.os_family == 'RedHat' and ansible_facts.distribution_major_version | int < 8"
+  when: "ansible_facts.os_family == 'RedHat' and el_major_version | int < 8"
+
+# The unversioned python-pip resolves to the EPEL 6 package for Python 2.6,
+# while /usr/bin/python is 2.7 there.
+- name: Set list of pip packages to install for Amazon Linux 1
+  set_fact:
+    pip_packages:
+      - python27-pip
+      - python27-setuptools
+  when: amazon_linux_1 | bool
 
 - name: Add os and updates repositories for version 6
   yum_repository:
@@ -113,7 +122,7 @@
     path: /etc/rpm/macros.image-language-conf
     state: absent
 
-- name: Install epel-release (8 and higher)
+- name: Install epel-release (8 and higher, Amazon Linux 1)
   yum:
     name: epel-release
     state: present
@@ -122,7 +131,7 @@
   until: pkg_mgr_retry_done | bool
   retries: "{{ pkg_mgr_retries }}"
   delay: "{{ pkg_mgr_retry_delay }}"
-  when: "ansible_facts.os_family == 'RedHat' and ansible_facts.distribution_major_version | int >= 8"
+  when: "ansible_facts.os_family == 'RedHat' and (el_major_version | int >= 8 or amazon_linux_1 | bool)"
 
 - name: Install epel-release (7 and less)
   yum:

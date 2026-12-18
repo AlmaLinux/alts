@@ -1,5 +1,10 @@
 ---
 procps_pkg: "procps"
+# Amazon Linux 1 reports its release year (2011..2018) as the major version,
+# so plain numeric comparisons take it for a "version 8 or higher" system.
+# It is an EL6-era distribution: yum, Python 2, no procps-ng.
+amazon_linux_1: "{{ ansible_facts.distribution == 'Amazon' and ansible_facts.distribution_major_version | int in range(2011, 2019) }}"
+el_major_version: "{{ 6 if amazon_linux_1 | bool else ansible_facts.distribution_major_version | int }}"
 centos_repo_baseurl: "https://vault.centos.org"
 # Source of truth lives in the alts config
 # (`CelerConfig.third_party_repo_ssh_hosts`) and is passed in as an
