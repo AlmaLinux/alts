@@ -175,7 +175,6 @@
     - ansible_facts.os_family == 'RedHat'
     - ansible_facts.distribution_major_version == '8'
     - needs_module_hotfixes
-    - module_name is not defined
   tags:
     - install_package
 
@@ -190,7 +189,6 @@
     - ansible_facts.os_family == 'RedHat'
     - ansible_facts.distribution_major_version == '8'
     - needs_module_hotfixes
-    - module_name is not defined
   tags:
     - install_package
 
