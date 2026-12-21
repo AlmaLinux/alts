@@ -1,4 +1,9 @@
 ---
+# Amazon Linux 1 reports its major version as the release year (2011-2018),
+# but it is an EL6-like system: yum, procps, Python 2.6 by default.
+amazon_linux_1: "{{ ansible_facts.distribution == 'Amazon' and ansible_facts.distribution_major_version | int in range(2011, 2019) }}"
+# Major version to compare with in EL version checks
+el_major_version: "{{ 6 if amazon_linux_1 | bool else ansible_facts.distribution_major_version | int }}"
 procps_pkg: "procps"
 centos_repo_baseurl: "https://vault.centos.org"
 # Source of truth lives in the alts config
