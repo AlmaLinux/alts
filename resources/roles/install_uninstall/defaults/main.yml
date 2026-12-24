@@ -11,6 +11,11 @@ force_install_pkgs:
   - "systemd-standalone-tmpfiles"
   - "libcrypt-nss"
   - "389-ds-base-tests"
+# Same forced install as for force_install_pkgs, but after it the dependencies
+# that repos can resolve are installed too. Use it for packages that are forced
+# because of a missing dependency (not a conflict) and ship binaries, so their
+# shared libraries are present for the integrity check.
+force_install_with_deps_pkgs:
   - "cockpit-docker"
   - "cockpit-kubernetes"
 # Packages that EL8 dnf hides or refuses in build repos until those repos are
