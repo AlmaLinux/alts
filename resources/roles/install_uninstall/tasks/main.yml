@@ -245,6 +245,33 @@
       retries: "{{ pkg_mgr_retries }}"
       delay: "{{ pkg_mgr_retry_delay }}"
 
+    # rpm --nodeps skips every dependency, also those the repos can resolve:
+    # cockpit-kubernetes on EL7 requires /usr/bin/kubectl, which no repo
+    # provides, and so was left without json-glib, which the OS ships, and its
+    # integrity test failed (libjson-glib-1.0.so.0 => not found). Install a
+    # provider of each requirement that is not provided yet, one at a time, so
+    # that one that cannot be resolved does not stop the others; the downloaded
+    # RPM's own provides and files are skipped. Best effort: what cannot be
+    # installed is left to --nodeps, as before.
+    - name: Install the dependencies of the downloaded RPM that the repos resolve
+      ansible.builtin.shell:
+        cmd: |
+          cd /tmp/force_install || exit 0
+          own=$( (rpm -qp --provides ./*.rpm | awk '{print $1}'; rpm -qpl ./*.rpm) 2>/dev/null )
+          rpm -qp --requires ./*.rpm 2>/dev/null | awk '{print $1}' \
+            | grep -v '^rpmlib(' | sort -u | while IFS= read -r req; do
+              printf '%s\n' "${own}" | grep -qxF -e "${req}" && continue
+              rpm -q --quiet --whatprovides "${req}" 2>/dev/null && continue
+              if {{ 'yum' if el_major_version | int <= 7 else 'dnf' }} install -y "${req}" >/dev/null 2>&1; then
+                  echo "installed a provider of ${req}"
+              else
+                  echo "no installable provider of ${req}, left to --nodeps"
+              fi
+          done
+      register: force_install_deps
+      changed_when: "'installed a provider' in force_install_deps.stdout"
+      failed_when: false
+
     - name: Install downloaded RPM bypassing conflicts
       ansible.builtin.shell:
         cmd: "rpm -i --nodeps --force /tmp/force_install/*.rpm"
