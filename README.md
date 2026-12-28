@@ -104,6 +104,8 @@ docker_images:
   almalinux-10-kitten: "almalinux/10-kitten-init:10-kitten"
 ```
 
+In i686 environments of AlmaLinux 10 and Kitten `/var/cache/dnf` is a tmpfs, in the memory of the worker: dnf there can't read its cache on a file system with inode numbers above 2^32, e.g. a big XFS (`Cannot open .../repomd.xml: No such file or directory`).
+
 tmt tests
 --
 
