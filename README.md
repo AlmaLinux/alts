@@ -92,6 +92,8 @@ Every docker task, a package test task or a tmt task, runs in a container of an 
 
 x86_64, x86_64_v2 and i686 tasks share the multi-platform tags of the init images (`almalinux/9-init:9` serves `linux/amd64` and `linux/386`): the container is created for the platform of the task, and before it the runner pulls the image for that platform (`docker pull --platform`) unless the worker has it (`docker image inspect --platform`, Docker 28.1 or newer; with older Docker the image is pulled for every task).
 
+There is no EPEL for i686, so i686 environments get neither `epel-release` nor the EPEL repository: `bats` comes from its release archive on GitHub, `ansible-core` from AppStream (AlmaLinux 9 and newer; AlmaLinux 8 has none for i686), and tmt tasks fail at the initial provision.
+
 The images come only from `docker_images` of the worker config: full names with tags of init images by `<dist_name>-<dist_version>` of the task. An entry `<dist_name>-<dist_version>-<dist_arch>` takes precedence for one architecture, and the major version is tried after the full one (`almalinux-9` serves 9.6). A task of a platform missing there fails at `prepare_work_dir` with the keys it has looked for. There are no defaults in the code:
 
 ```yaml
