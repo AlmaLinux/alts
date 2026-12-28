@@ -1289,6 +1289,71 @@ def test_tmt_build_rpm_identity(tmp_path, monkeypatch, scenario):
         assert 'unsatisfied dependency' in error
 
 
+@pytest.mark.parametrize('second_error', [None, 'nothing provides libfoo'])
+def test_tmt_build_packages_that_conflict(tmp_path, monkeypatch, second_error):
+    """
+    Two pairs of a build exclude each other, dnf names one at a time: the
+    variants are left out, all the rest has to be installed.
+    """
+    packages = [
+        'curl-1:7.76-1.el9.x86_64', 'curl-minimal-1:7.76-1.el9.x86_64',
+        'libcurl-1:7.76-1.el9.x86_64', 'libcurl-minimal-1:7.76-1.el9.x86_64',
+    ]
+    main = [packages[0], packages[2]]
+    identity = 'a' * 64
+    installs = []
+
+    def conflict(name):
+        return 1, '', (
+            f'  - package {name}-minimal-1:7.76-1.el9.x86_64 from @commandline '
+            f'conflicts with {name} provided by {name}-1:7.76-1.el9.x86_64 '
+            'from @commandline'
+        )
+
+    def run(*args):
+        if args[0] == 'bash' and 'rpm -qp' in args[2]:
+            return 0, ''.join(f'{spec} {identity}\n' for spec in packages), ''
+        if args[:2] == ('rpm', '-qa'):
+            return 0, ''.join(f'{spec} {identity}\n' for spec in main), ''
+        if 'install' in args or args[0] == 'bash':
+            installs.append(args)
+            return [
+                conflict('curl'),
+                conflict('libcurl'),
+                (1, '', second_error) if second_error else (0, '', ''),
+            ][len(installs) - 1]
+        return 0, '', ''
+
+    runner = make_runner(work_dir=tmp_path)
+    runner._repositories = [{'name': 'build-br', 'url': 'https://example.org'}]
+    monkeypatch.setattr(runner, 'exec_command', run)
+    code, log, error = runner._install_tmt_build_packages(packages, 'build-br')
+    artifacts = '/var/share/test-artifacts'
+    assert installs == [
+        ('bash', '-c', f'dnf -y install {artifacts}/*.rpm'),
+        ('dnf', '-y', 'install', '--allowerasing',
+         f'{artifacts}/curl-7.76-1.el9.x86_64.rpm',
+         f'{artifacts}/libcurl-7.76-1.el9.x86_64.rpm',
+         f'{artifacts}/libcurl-minimal-7.76-1.el9.x86_64.rpm'),
+        ('dnf', '-y', 'install', '--allowerasing',
+         f'{artifacts}/curl-7.76-1.el9.x86_64.rpm',
+         f'{artifacts}/libcurl-7.76-1.el9.x86_64.rpm'),
+    ]
+    assert runner.tmt_report == {
+        'installed_packages': main,
+        'excluded_packages': [
+            {'name': packages[1], 'reason': 'conflicts with curl of the same build'},
+            {'name': packages[3], 'reason': 'conflicts with libcurl of the same build'},
+        ],
+    }
+    if second_error:
+        assert code == 1
+        assert second_error in error
+    else:
+        assert (code, error) == (0, '')
+        assert f'Not installed: {packages[1]}, conflicts with curl' in log
+
+
 def test_copy_tmt_run_ignores_permissions_and_special_files(tmp_path, monkeypatch):
     runner = SimpleNamespace(env_name='stopped-container')
 

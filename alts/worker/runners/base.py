@@ -84,6 +84,7 @@ from alts.worker.tmt import (
     count_outcomes,
     exclude_from_discover,
     extract_step_errors,
+    find_conflicting_variants,
     find_internal_plans,
     format_result_summary,
     get_output_log,
@@ -1682,20 +1683,60 @@ class BaseRunner(object):
         install_code, install_out, install_err = self.exec_command(
             'bash', '-c', f'{self.pkg_manager} -y install {rpm_glob}',
         )
+        # Some packages of a build exclude each other, e.g. brltty and
+        # brltty-minimal: install the main one. The image may have the
+        # variant (coreutils-single), only --allowerasing replaces it
+        names = {spec: spec.rsplit('-', 2)[0] for spec in sorted(downloaded)}
+        variants = {}
+        while install_code:
+            found = find_conflicting_variants(
+                f'{install_out}\n{install_err}', names.values(),
+            )
+            if found.keys() <= variants.keys():
+                break
+            variants.update(found)
+            install_code, install_out, install_err = self.exec_command(
+                self.pkg_manager, '-y', 'install', '--allowerasing',
+                *(
+                    # The file names have no epoch
+                    f'{TEST_ARTIFACTS_DIR}/{re.sub("-[0-9]+:", "-", spec)}.rpm'
+                    for spec, name in names.items() if name not in variants
+                ),
+            )
+        excluded = {
+            spec: f'conflicts with {variants[name]} of the same build'
+            for spec, name in names.items() if name in variants
+        }
         code, out, err = self.exec_command('rpm', '-qa', '--qf', query_format)
         installed = identities(out) if code == 0 else {}
         missing = sorted(
             spec for spec, digests in downloaded.items()
-            if not digests <= installed.get(spec, set())
+            if spec not in excluded
+            and not digests <= installed.get(spec, set())
         )
-        self._tmt_report['installed_packages'] = sorted(expected - set(missing))
+        self._tmt_report['installed_packages'] = sorted(
+            expected - set(missing) - excluded.keys()
+        )
+        if excluded:
+            self._tmt_report['excluded_packages'] = [
+                {'name': spec, 'reason': reason}
+                for spec, reason in excluded.items()
+            ]
         if install_code or code or missing:
             return 1, install_out, (
                 'Cannot install and verify the requested build RPMs. '
                 f'Missing or different build artifact: {", ".join(missing) or "none"}. '
                 f'{install_err} {err}'
             )
-        return 0, f'Installed build packages from {build_repo}: {", ".join(sorted(expected))}', ''
+        log = [
+            f'Installed build packages from {build_repo}: '
+            f'{", ".join(self._tmt_report["installed_packages"])}'
+        ]
+        log.extend(
+            f'Not installed: {spec}, {reason}'
+            for spec, reason in excluded.items()
+        )
+        return 0, '\n'.join(log), ''
 
     def _export_tmt_plans(
         self,
