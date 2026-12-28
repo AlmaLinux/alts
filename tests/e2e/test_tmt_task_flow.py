@@ -43,6 +43,7 @@ INIT_CONTAINER = {
     'cgroupns_mode': 'private',
     'security_opts': ['writable-cgroups=true'],
     'tmpfs': ['/run', '/run/lock'],
+    'sysctls': {'net.ipv6.conf.all.disable_ipv6': '1'},
     'command': None,
     'privileged': False,
 }
@@ -135,6 +136,11 @@ class Flow:
         monkeypatch.setattr(
             docker_runner,
             'CGROUP_V2_CONTROLLERS_FILE',
+            str(cgroup_controllers),
+        )
+        monkeypatch.setattr(
+            docker_runner,
+            'DISABLE_IPV6_SYSCTL_FILE',
             str(cgroup_controllers),
         )
         monkeypatch.setattr(base_runner, 'PulpLogsUploader', FakeUploader)

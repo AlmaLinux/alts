@@ -21,6 +21,15 @@ resource "docker_container" "${container_name}" {
     "/run" = ""
     "/run/lock" = ""
   }
+% if disable_ipv6:
+  # Docker networks are IPv4 only by default, so the container would have
+  # ::1 on lo and no IPv6 on eth0. A server on the first address of
+  # localhost listens on ::1 then, and a client with AI_ADDRCONFIG gets
+  # only 127.0.0.1. Without IPv6 on lo Docker leaves ::1 out of /etc/hosts
+  sysctls = {
+    "net.ipv6.conf.all.disable_ipv6" = "1"
+  }
+% endif
   env = [
 % if http_proxy:
     "http_proxy=${http_proxy}",

@@ -45,6 +45,7 @@ __all__ = ['DockerImageNotConfigured', 'DockerRunner']
 # writable-cgroups appeared in Docker 28.0.0 (moby PR #48828)
 INIT_CONTAINER_MIN_DOCKER_VERSION = (28, 0)
 CGROUP_V2_CONTROLLERS_FILE = '/sys/fs/cgroup/cgroup.controllers'
+DISABLE_IPV6_SYSCTL_FILE = '/proc/sys/net/ipv6/conf/all/disable_ipv6'
 IMAGE_PULL_TIMEOUT = 1800  # 30 minutes in seconds
 IMAGE_INDEX_TYPES = {
     'application/vnd.oci.image.index.v1+json',
@@ -220,6 +221,9 @@ class DockerRunner(BaseRunner):
             http_proxy=http_proxy,
             https_proxy=https_proxy,
             no_proxy=no_proxy,
+            # A worker kernel without IPv6 has no such sysctl, and a
+            # container that sets it doesn't start
+            disable_ipv6=os.path.exists(DISABLE_IPV6_SYSCTL_FILE),
         )
 
     @staticmethod

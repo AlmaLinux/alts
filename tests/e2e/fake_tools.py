@@ -126,6 +126,7 @@ def parse_docker_tf(text):
         return match.group(1).strip() if match else None
 
     tmpfs = re.search(r'tmpfs = \{(.*?)\}', container, re.S)
+    sysctls = re.search(r'sysctls = \{(.*?)\}', container, re.DOTALL)
     command = value(container, 'command')
     security_opts = value(container, 'security_opts')
     return {
@@ -135,6 +136,9 @@ def parse_docker_tf(text):
         'cgroupns_mode': json.loads(value(container, 'cgroupns_mode') or 'null'),
         'security_opts': json.loads(security_opts) if security_opts else [],
         'tmpfs': re.findall(r'"([^"]+)" = ""', tmpfs.group(1)) if tmpfs else [],
+        'sysctls': dict(
+            re.findall(r'"([^"]+)" = "([^"]*)"', sysctls.group(1))
+        ) if sysctls else {},
         'command': json.loads(command) if command else None,
         'privileged': value(container, 'privileged') == 'true',
         'running': True,

@@ -199,6 +199,34 @@ class TestInitContainer:
         assert 'command' not in tf
         assert 'privileged =' not in tf
 
+    @pytest.mark.parametrize('worker_has_ipv6', [True, False])
+    def test_render_disabled_ipv6(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        worker_has_ipv6: bool,
+    ):
+        """
+        The container has no IPv6 at all, not even ::1 on lo, for a
+        server and a client to choose the same address of localhost. A
+        worker kernel without IPv6 has no such sysctl: setting it there
+        would keep the container from starting.
+        """
+        sysctl_file = Path(tmp_path, 'disable_ipv6')
+        if worker_has_ipv6:
+            sysctl_file.touch()
+        monkeypatch.setattr(
+            docker_runner, 'DISABLE_IPV6_SYSCTL_FILE', str(sysctl_file),
+        )
+        make_runner(work_dir=tmp_path)._render_tf_main_file()
+        tf = Path(tmp_path, 'docker.tf').read_text()
+        sysctls = re.findall(r'^  sysctls = \{\n(.*?)^  \}$', tf, re.MULTILINE | re.DOTALL)
+        assert sysctls == (
+            ['    "net.ipv6.conf.all.disable_ipv6" = "1"\n']
+            if worker_has_ipv6
+            else []
+        )
+
     @pytest.mark.parametrize(
         'cgroup_v2, docker_version, error',
         [
