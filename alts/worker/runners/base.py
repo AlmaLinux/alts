@@ -840,6 +840,10 @@ class BaseRunner(object):
             ),
             'tmt_is_needed': self.tmt_is_needed,
             'init_container': self.init_container,
+            'tmt_build_packages': sorted({
+                spec.rsplit('-', 2)[0]
+                for spec in self._package_tests.get('packages') or []
+            }),
         }
         if (
             self.tmt_is_needed

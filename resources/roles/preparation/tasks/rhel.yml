@@ -394,7 +394,8 @@
 
 - name: Install packages tests expect from CI machines (tmt tasks)
   command: >-
-    dnf -y --setopt=strict=0 install {{ tmt_extra_packages | join(' ') }}
+    dnf -y --setopt=strict=0 install
+    {{ tmt_extra_packages | difference(tmt_build_packages) | join(' ') }}
   register: pkg_mgr_result
   until: pkg_mgr_retry_done | bool
   retries: "{{ pkg_mgr_retries }}"
@@ -419,6 +420,18 @@
     enabled: true
     state: started
   when: tmt_is_needed | bool
+
+# The CI machines have it running since their boot, and a container isn't
+# booted again after the packages are installed. Tests of rsyslog itself
+# start the rsyslog of the build
+- name: Enable and start rsyslog (tmt tasks)
+  systemd:
+    name: rsyslog
+    enabled: true
+    state: started
+  when:
+    - tmt_is_needed | bool
+    - "'rsyslog' not in tmt_build_packages"
 
 # /etc/fstab must exist and not be empty: cups tests print it with lp,
 # and lp refuses an empty file ("No file in print request")

@@ -183,6 +183,30 @@ def test_tmt_extra_packages():
     assert task['when'] == 'tmt_is_needed | bool'
 
 
+def test_tmt_programs_of_ci_machines():
+    """
+    Programs tests call without requiring them, and the running rsyslog
+    that writes /var/log/maillog, are only for the tmt tasks. None of
+    them comes from the released packages when it is what the build has.
+    """
+    defaults = load_yaml('defaults', 'main.yml')
+    assert {
+        'chrony', 'glibc-gconv-extra', 'iputils', 'rsyslog', 'sudo', 'xz',
+    } <= set(defaults['tmt_extra_packages'])
+    assert defaults['tmt_build_packages'] == []
+    command = get_task(
+        'Install packages tests expect from CI machines (tmt tasks)'
+    )['command']
+    assert 'tmt_extra_packages | difference(tmt_build_packages)' in command
+    task = get_task('Enable and start rsyslog (tmt tasks)')
+    assert task['systemd'] == {
+        'name': 'rsyslog', 'enabled': True, 'state': 'started',
+    }
+    assert task['when'] == [
+        'tmt_is_needed | bool', "'rsyslog' not in tmt_build_packages",
+    ]
+
+
 @pytest.mark.parametrize(
     'ipv6_line, expected_line',
     [
