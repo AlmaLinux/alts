@@ -35,5 +35,20 @@ tmt_extra_packages:
   - logrotate
   - openssl
   - man-db
+  # ping: libpcap and net-tools tests
+  - iputils
+  # memcached tests
+  - sudo
+  # chronyc: libedit tests
+  - chrony
+  # A weak dependency of glibc: gutenprint tests need ISO-8859-x
+  - glibc-gconv-extra
+  # xzcat: spamassassin tests
+  - xz
+  # /var/log/maillog: postfix tests
+  - rsyslog
+# Names of the packages the tested build has. They come only from the
+# build: the environment has no released version of what it tests
+tmt_build_packages: []
 # The only line of /etc/fstab when the container has none or an empty one
 tmt_fstab_comment: "# /etc/fstab: empty in the container, tests print it (cups lp)"

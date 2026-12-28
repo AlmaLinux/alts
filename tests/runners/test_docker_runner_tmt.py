@@ -131,6 +131,36 @@ def test_el8_fmf_repository_provision_vars(
     assert variables['repositories'] == []
 
 
+@pytest.mark.parametrize(
+    'package_tests, expected',
+    [
+        pytest.param(None, [], id='ordinary-task'),
+        pytest.param(PUBLIC_TESTS, [], id='no-packages'),
+        pytest.param(
+            dict(PUBLIC_TESTS, packages=[
+                'rsyslog-8.2102.0-15.el9.x86_64',
+                'rsyslog-mmjsonparse-8.2102.0-15.el9.x86_64',
+                'chrony-2:4.6-1.el9.x86_64',
+                'chrony-2:4.6-1.el9.i686',
+            ]),
+            ['chrony', 'rsyslog', 'rsyslog-mmjsonparse'],
+            id='packages',
+        ),
+    ],
+)
+def test_build_package_names_provision_var(
+    tmp_path, monkeypatch, package_tests, expected,
+):
+    """The provision doesn't install released packages the build has."""
+    runner = make_runner(package_tests=package_tests, work_dir=tmp_path)
+    run = Mock(return_value=(0, '', ''))
+    monkeypatch.setattr(runner, 'run_ansible_command', run)
+    assert runner.initial_provision()[0] == 0
+    args = run.call_args.args[0]
+    variables = ast.literal_eval(args[args.index('-e') + 1])
+    assert variables['tmt_build_packages'] == expected
+
+
 class TestInitContainer:
     @pytest.mark.parametrize(
         'package_tests',
