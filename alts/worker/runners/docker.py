@@ -191,6 +191,20 @@ class DockerRunner(BaseRunner):
         """
         return True
 
+    @property
+    def dnf_cache_in_tmpfs(self) -> bool:
+        """
+        libdnf of EL10 is built for i686 without 64-bit file offsets: its
+        readdir() fails on inode numbers above 2^32, which a big XFS file
+        system of the worker has. Downloaded metadata don't get into the
+        cache then, and dnf stops with "Cannot open .../repomd.xml: No
+        such file or directory". Inode numbers of tmpfs are small.
+        """
+        return (
+            ARCH_PLATFORM_MAPPING.get(self.dist_arch) == 'linux/386'
+            and self.dist_version.startswith('10')
+        )
+
     def _render_tf_main_file(self):
         """
         Renders Terraform file for creating a template.
@@ -217,6 +231,7 @@ class DockerRunner(BaseRunner):
             container_name=self.env_name,
             external_network=external_network,
             image_platform=image_platform,
+            dnf_cache_in_tmpfs=self.dnf_cache_in_tmpfs,
             http_proxy=http_proxy,
             https_proxy=https_proxy,
             no_proxy=no_proxy,

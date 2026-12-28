@@ -200,6 +200,34 @@ class TestInitContainer:
         assert 'privileged =' not in tf
 
     @pytest.mark.parametrize(
+        'dist_version, dist_arch, expected',
+        [
+            ('10', 'i686', True),
+            ('10.1', 'i386', True),
+            ('10-kitten', 'i686', True),
+            ('10', 'x86_64', False),
+            ('10', 'x86_64_v2', False),
+            ('9', 'i686', False),
+            ('8.10', 'i686', False),
+        ],
+    )
+    def test_dnf_cache_in_tmpfs(
+        self,
+        tmp_path: Path,
+        dist_version: str,
+        dist_arch: str,
+        expected: bool,
+    ):
+        """Only dnf of i686 EL10 can't read a cache with big inodes."""
+        make_runner(
+            dist_version, work_dir=tmp_path, dist_arch=dist_arch,
+        )._render_tf_main_file()
+        tf = Path(tmp_path, 'docker.tf').read_text()
+        tmpfs = re.search(r'^  tmpfs = \{\n(.*?)^  \}$', tf, re.MULTILINE | re.DOTALL)
+        assert ('"/var/cache/dnf" = "mode=0755"' in tmpfs.group(1)) == expected
+        assert '"/run/lock" = ""' in tmpfs.group(1)
+
+    @pytest.mark.parametrize(
         'cgroup_v2, docker_version, error',
         [
             pytest.param(True, (0, '29.1.0', ''), None, id='supported'),
