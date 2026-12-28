@@ -3,6 +3,10 @@ procps_pkg: "procps"
 centos_repo_baseurl: "https://vault.centos.org"
 cleanup_yum_conf_docs_settings: true
 ignore_ansible_install_errors: false
+# bats for i686, where it can't come from EPEL (the version of EPEL 10)
+bats_archive_version: "1.11.1"
+bats_archive_url: "https://github.com/bats-core/bats-core/archive/refs/tags/v{{ bats_archive_version }}.tar.gz"
+bats_archive_sha256: "5c57ed9616b78f7fd8c553b9bae3c7c9870119edd727ec17dbd1185c599f79d9"
 # The environment is a container with systemd as PID 1
 init_container: false
 # tmt tasks (tmt_is_needed), ALTS-6
@@ -35,5 +39,20 @@ tmt_extra_packages:
   - logrotate
   - openssl
   - man-db
+  # ping: libpcap and net-tools tests
+  - iputils
+  # memcached tests
+  - sudo
+  # chronyc: libedit tests
+  - chrony
+  # A weak dependency of glibc: gutenprint tests need ISO-8859-x
+  - glibc-gconv-extra
+  # xzcat: spamassassin tests
+  - xz
+  # /var/log/maillog: postfix tests
+  - rsyslog
+# Names of the packages the tested build has. They come only from the
+# build: the environment has no released version of what it tests
+tmt_build_packages: []
 # The only line of /etc/fstab when the container has none or an empty one
 tmt_fstab_comment: "# /etc/fstab: empty in the container, tests print it (cups lp)"

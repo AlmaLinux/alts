@@ -16,6 +16,7 @@ from alts.worker.tmt import (
     count_outcomes,
     exclude_from_discover,
     extract_step_errors,
+    find_conflicting_variants,
     find_internal_plans,
     make_result_keys,
     parse_discovered_tests,
@@ -248,6 +249,54 @@ def test_build_tmt_command_discover_only():
         'plans', '--name', r'^/plans/tier1/public$',
         'tests', '--filter', 'tier: 1',
     ]
+
+
+DNF_BRLTTY = """\
+Error:
+ Problem: package brltty-6.6-16.el10.x86_64 from @commandline conflicts with brltty-minimal provided by brltty-minimal-6.6-16.el10.x86_64 from @commandline
+  - package brltty-minimal-6.6-16.el10.x86_64 from @commandline conflicts with brltty provided by brltty-6.6-16.el10.x86_64 from @commandline
+  - conflicting requests
+"""
+DNF_CURL = """\
+Error:
+ Problem: problem with installed package libcurl-minimal-8.12.1-9.el10_3.x86_64
+  - package libcurl-minimal-8.12.1-9.el10_3.x86_64 from @System conflicts with libcurl(x86-64) provided by libcurl-8.12.1-9.el10_3.x86_64 from @commandline
+  - package libcurl-minimal-8.12.1-6.el10.x86_64 from baseos conflicts with libcurl(x86-64) provided by libcurl-8.12.1-9.el10_3.x86_64 from @commandline
+  - conflicting requests
+"""
+DNF_ALTERNATIVES = """\
+Error:
+ Problem: package exporter-openjdk11-0.12.0-9.el8.noarch from @commandline conflicts with exporter-jdk-binding provided by exporter-openjdk17-0.12.0-9.el8.noarch from @commandline
+  - conflicting requests
+"""
+
+
+@pytest.mark.parametrize(
+    'dnf_output, packages, expected',
+    [
+        pytest.param(
+            DNF_BRLTTY, ['brltty', 'brltty-minimal', 'brltty-docs'],
+            {'brltty-minimal': 'brltty'}, id='both-ways',
+        ),
+        pytest.param(
+            DNF_CURL, ['curl', 'libcurl', 'libcurl-minimal'],
+            {'libcurl-minimal': 'libcurl'}, id='capability-and-installed',
+        ),
+        pytest.param(
+            DNF_CURL, ['libcurl', 'libcurl-devel'], {}, id='not-of-the-build',
+        ),
+        pytest.param(
+            DNF_ALTERNATIVES, ['exporter-openjdk11', 'exporter-openjdk17'], {},
+            id='no-main-package',
+        ),
+        pytest.param(
+            'Error: nothing provides libfoo needed by brltty-6.6-16.el10.x86_64',
+            ['brltty', 'brltty-minimal'], {}, id='another-error',
+        ),
+    ],
+)
+def test_find_conflicting_variants(dnf_output, packages, expected):
+    assert find_conflicting_variants(dnf_output, packages) == expected
 
 
 def test_find_internal_plans():

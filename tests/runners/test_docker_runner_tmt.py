@@ -131,6 +131,36 @@ def test_el8_fmf_repository_provision_vars(
     assert variables['repositories'] == []
 
 
+@pytest.mark.parametrize(
+    'package_tests, expected',
+    [
+        pytest.param(None, [], id='ordinary-task'),
+        pytest.param(PUBLIC_TESTS, [], id='no-packages'),
+        pytest.param(
+            dict(PUBLIC_TESTS, packages=[
+                'rsyslog-8.2102.0-15.el9.x86_64',
+                'rsyslog-mmjsonparse-8.2102.0-15.el9.x86_64',
+                'chrony-2:4.6-1.el9.x86_64',
+                'chrony-2:4.6-1.el9.i686',
+            ]),
+            ['chrony', 'rsyslog', 'rsyslog-mmjsonparse'],
+            id='packages',
+        ),
+    ],
+)
+def test_build_package_names_provision_var(
+    tmp_path, monkeypatch, package_tests, expected,
+):
+    """The provision doesn't install released packages the build has."""
+    runner = make_runner(package_tests=package_tests, work_dir=tmp_path)
+    run = Mock(return_value=(0, '', ''))
+    monkeypatch.setattr(runner, 'run_ansible_command', run)
+    assert runner.initial_provision()[0] == 0
+    args = run.call_args.args[0]
+    variables = ast.literal_eval(args[args.index('-e') + 1])
+    assert variables['tmt_build_packages'] == expected
+
+
 class TestInitContainer:
     @pytest.mark.parametrize(
         'package_tests',
@@ -198,6 +228,34 @@ class TestInitContainer:
         assert re.search(r'tmpfs = \{\s*"/run" = ""\s*"/run/lock" = ""\s*\}', tf)
         assert 'command' not in tf
         assert 'privileged =' not in tf
+
+    @pytest.mark.parametrize(
+        'dist_version, dist_arch, expected',
+        [
+            ('10', 'i686', True),
+            ('10.1', 'i386', True),
+            ('10-kitten', 'i686', True),
+            ('10', 'x86_64', False),
+            ('10', 'x86_64_v2', False),
+            ('9', 'i686', False),
+            ('8.10', 'i686', False),
+        ],
+    )
+    def test_dnf_cache_in_tmpfs(
+        self,
+        tmp_path: Path,
+        dist_version: str,
+        dist_arch: str,
+        expected: bool,
+    ):
+        """Only dnf of i686 EL10 can't read a cache with big inodes."""
+        make_runner(
+            dist_version, work_dir=tmp_path, dist_arch=dist_arch,
+        )._render_tf_main_file()
+        tf = Path(tmp_path, 'docker.tf').read_text()
+        tmpfs = re.search(r'^  tmpfs = \{\n(.*?)^  \}$', tf, re.MULTILINE | re.DOTALL)
+        assert ('"/var/cache/dnf" = "mode=0755"' in tmpfs.group(1)) == expected
+        assert '"/run/lock" = ""' in tmpfs.group(1)
 
     @pytest.mark.parametrize(
         'cgroup_v2, docker_version, error',
@@ -1287,6 +1345,71 @@ def test_tmt_build_rpm_identity(tmp_path, monkeypatch, scenario):
         assert multilib in error
     if scenario == 'dnf-error':
         assert 'unsatisfied dependency' in error
+
+
+@pytest.mark.parametrize('second_error', [None, 'nothing provides libfoo'])
+def test_tmt_build_packages_that_conflict(tmp_path, monkeypatch, second_error):
+    """
+    Two pairs of a build exclude each other, dnf names one at a time: the
+    variants are left out, all the rest has to be installed.
+    """
+    packages = [
+        'curl-1:7.76-1.el9.x86_64', 'curl-minimal-1:7.76-1.el9.x86_64',
+        'libcurl-1:7.76-1.el9.x86_64', 'libcurl-minimal-1:7.76-1.el9.x86_64',
+    ]
+    main = [packages[0], packages[2]]
+    identity = 'a' * 64
+    installs = []
+
+    def conflict(name):
+        return 1, '', (
+            f'  - package {name}-minimal-1:7.76-1.el9.x86_64 from @commandline '
+            f'conflicts with {name} provided by {name}-1:7.76-1.el9.x86_64 '
+            'from @commandline'
+        )
+
+    def run(*args):
+        if args[0] == 'bash' and 'rpm -qp' in args[2]:
+            return 0, ''.join(f'{spec} {identity}\n' for spec in packages), ''
+        if args[:2] == ('rpm', '-qa'):
+            return 0, ''.join(f'{spec} {identity}\n' for spec in main), ''
+        if 'install' in args or args[0] == 'bash':
+            installs.append(args)
+            return [
+                conflict('curl'),
+                conflict('libcurl'),
+                (1, '', second_error) if second_error else (0, '', ''),
+            ][len(installs) - 1]
+        return 0, '', ''
+
+    runner = make_runner(work_dir=tmp_path)
+    runner._repositories = [{'name': 'build-br', 'url': 'https://example.org'}]
+    monkeypatch.setattr(runner, 'exec_command', run)
+    code, log, error = runner._install_tmt_build_packages(packages, 'build-br')
+    artifacts = '/var/share/test-artifacts'
+    assert installs == [
+        ('bash', '-c', f'dnf -y install {artifacts}/*.rpm'),
+        ('dnf', '-y', 'install', '--allowerasing',
+         f'{artifacts}/curl-7.76-1.el9.x86_64.rpm',
+         f'{artifacts}/libcurl-7.76-1.el9.x86_64.rpm',
+         f'{artifacts}/libcurl-minimal-7.76-1.el9.x86_64.rpm'),
+        ('dnf', '-y', 'install', '--allowerasing',
+         f'{artifacts}/curl-7.76-1.el9.x86_64.rpm',
+         f'{artifacts}/libcurl-7.76-1.el9.x86_64.rpm'),
+    ]
+    assert runner.tmt_report == {
+        'installed_packages': main,
+        'excluded_packages': [
+            {'name': packages[1], 'reason': 'conflicts with curl of the same build'},
+            {'name': packages[3], 'reason': 'conflicts with libcurl of the same build'},
+        ],
+    }
+    if second_error:
+        assert code == 1
+        assert second_error in error
+    else:
+        assert (code, error) == (0, '')
+        assert f'Not installed: {packages[1]}, conflicts with curl' in log
 
 
 def test_copy_tmt_run_ignores_permissions_and_special_files(tmp_path, monkeypatch):

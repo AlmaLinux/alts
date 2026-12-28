@@ -1,4 +1,21 @@
 ---
+# Docker networks are IPv4 only by default: eth0 has no IPv6, but lo has
+# ::1 and /etc/hosts gives it to localhost. A server on the first address
+# of localhost listens on ::1 then, and a client with AI_ADDRCONFIG gets
+# only 127.0.0.1 and is refused (vim tests). ::1 itself stays, services
+# like memcached listen on it by default. /etc/hosts is a bind mount: it
+# can be written, but not replaced
+- name: Resolve localhost to 127.0.0.1 only (init containers)
+  shell: |
+    hosts=$(sed -E '/^::1[[:space:]]/s/[[:space:]]+localhost([[:space:]]|$)/\1/' /etc/hosts)
+    if [ "$hosts" != "$(cat /etc/hosts)" ]; then
+      printf '%s\n' "$hosts" > /etc/hosts
+      echo changed
+    fi
+  register: localhost_ipv4_only
+  changed_when: "'changed' in localhost_ipv4_only.stdout"
+  when: init_container | bool
+
 # Docker environments are AlmaLinux init containers, systemd is PID 1
 # (D-21, ALTS-11): let it finish booting before dnf and the tests
 - name: Wait for systemd to start (init containers)
@@ -10,6 +27,25 @@
   changed_when: false
   failed_when: init_systemd_state.stdout not in ['running', 'degraded']
   when: init_container | bool
+
+# There is no EPEL for i686: on such a system epel-release enables the
+# x86_64 repository, and dnf takes its packages into the dependencies.
+# i686 containers run on x86_64 kernels, where ansible_architecture is
+# x86_64, so check the userspace
+- name: Check whether the userspace is 32-bit x86
+  set_fact:
+    userspace_x32: "{{ ansible_facts.userspace_architecture in ('i386', 'i486', 'i586', 'i686') }}"
+
+- name: Set fact about EPEL repositories
+  set_fact:
+    epel_repos: "{{ [] if userspace_x32 | bool else ['epel'] }}"
+
+- name: Fail tmt tasks on i686
+  fail:
+    msg: "tmt tasks are not supported on i686: tmt and beakerlib come from EPEL, which has no i686"
+  when:
+    - tmt_is_needed | bool
+    - userspace_x32 | bool
 
 - name: Initial fact set
   set_fact:
@@ -25,7 +61,7 @@
     centos_distro_version: "7"
   when: >
     ansible_facts.distribution_major_version == '7' and
-    ansible_facts.userspace_architecture in ('i386', 'i486', 'i586', 'i686')
+    userspace_x32 | bool
 
 - name: Set fact about distro version for CentOS 7 x86_64
   set_fact:
@@ -39,10 +75,15 @@
 
 - set_fact:
     additional_packages:
-      - "{{ bats_package }}"
       - file
       - iproute
       - "{{ procps_pkg }}"
+
+# On i686 8 and higher bats is installed from its release archive below
+- name: Add bats to additional packages
+  set_fact:
+    additional_packages: "{{ [bats_package] + additional_packages }}"
+  when: not (userspace_x32 | bool) or centos_7_x32 | bool
 
 - set_fact:
     pip_packages:
@@ -140,7 +181,10 @@
   until: pkg_mgr_retry_done | bool
   retries: "{{ pkg_mgr_retries }}"
   delay: "{{ pkg_mgr_retry_delay }}"
-  when: "ansible_facts.os_family == 'RedHat' and ansible_facts.distribution_major_version | int >= 8"
+  when: >
+    ansible_facts.os_family == 'RedHat' and
+    ansible_facts.distribution_major_version | int >= 8 and
+    not (userspace_x32 | bool)
 
 - name: Install epel-release (7 and less)
   yum:
@@ -155,12 +199,8 @@
     epel_release_url is defined and
     epel_release_url and
     ansible_facts.os_family == 'RedHat' and
-    ansible_facts.distribution_major_version in ('6', '7')
-
-- name: Disable epel on 7 version 32-bit
-  shell:
-    cmd: yum-config-manager --disable epel
-  when: centos_7_x32 | bool
+    ansible_facts.distribution_major_version in ('6', '7') and
+    not (userspace_x32 | bool)
 
 - name: Update all packages
   package:
@@ -184,7 +224,7 @@
   yum:
     name: "{{ additional_packages + pip_packages }}"
     state: present
-    enablerepo: epel
+    enablerepo: "{{ epel_repos }}"
     lock_timeout: 300
   register: pkg_mgr_result
   until: pkg_mgr_retry_done | bool
@@ -203,6 +243,24 @@
   delay: "{{ pkg_mgr_retry_delay }}"
   when: centos_7_x32 | bool
 
+# bats is a set of bash scripts, any architecture can run it. Few tests
+# need it, so a failure here must not stop the others. curl and not
+# get_url: the latter of ansible-core < 2.16 fails on Python 3.12 (EL10)
+- name: Install bats from the release archive (i686, 8 and higher)
+  shell: |
+    set -e
+    dir=$(mktemp -d)
+    trap 'rm -rf "$dir"' EXIT
+    cd "$dir"
+    curl -fsSL --retry 3 --connect-timeout 30 --max-time 120 -o bats.tar.gz '{{ bats_archive_url }}'
+    echo '{{ bats_archive_sha256 }}  bats.tar.gz' | sha256sum -c -
+    tar -xzf bats.tar.gz --strip-components=1
+    ./install.sh /usr/local
+  when: >
+    userspace_x32 | bool and
+    ansible_facts.distribution_major_version | int >= 8
+  ignore_errors: true
+
 - name: Install ansible
   yum:
     name: ansible
@@ -215,6 +273,7 @@
   delay: "{{ pkg_mgr_retry_delay }}"
   when: >
     pytest_is_needed | bool and
+    not (userspace_x32 | bool) and
     (ansible_facts.distribution == 'Fedora' or
      ansible_facts.distribution_major_version | int < 10)
   ignore_errors: "{{ ignore_ansible_install_errors | bool }}"
@@ -236,8 +295,25 @@
   delay: "{{ pkg_mgr_retry_delay }}"
   when: >
     pytest_is_needed | bool and
+    not (userspace_x32 | bool) and
     ansible_facts.distribution != 'Fedora' and
     ansible_facts.distribution_major_version | int >= 10
+  ignore_errors: "{{ ignore_ansible_install_errors | bool }}"
+
+# AppStream of AlmaLinux 8 has no ansible-core for i686
+- name: Install ansible-core (i686, 9 and higher)
+  yum:
+    name: ansible-core
+    state: present
+    lock_timeout: 300
+  register: pkg_mgr_result
+  until: pkg_mgr_retry_done | bool
+  retries: "{{ pkg_mgr_retries }}"
+  delay: "{{ pkg_mgr_retry_delay }}"
+  when: >
+    pytest_is_needed | bool and
+    userspace_x32 | bool and
+    ansible_facts.distribution_major_version | int >= 9
   ignore_errors: "{{ ignore_ansible_install_errors | bool }}"
 
 # The build system republishes the task repositories while we test, e.g.
@@ -318,7 +394,8 @@
 
 - name: Install packages tests expect from CI machines (tmt tasks)
   command: >-
-    dnf -y --setopt=strict=0 install {{ tmt_extra_packages | join(' ') }}
+    dnf -y --setopt=strict=0 install
+    {{ tmt_extra_packages | difference(tmt_build_packages) | join(' ') }}
   register: pkg_mgr_result
   until: pkg_mgr_retry_done | bool
   retries: "{{ pkg_mgr_retries }}"
@@ -343,6 +420,18 @@
     enabled: true
     state: started
   when: tmt_is_needed | bool
+
+# The CI machines have it running since their boot, and a container isn't
+# booted again after the packages are installed. Tests of rsyslog itself
+# start the rsyslog of the build
+- name: Enable and start rsyslog (tmt tasks)
+  systemd:
+    name: rsyslog
+    enabled: true
+    state: started
+  when:
+    - tmt_is_needed | bool
+    - "'rsyslog' not in tmt_build_packages"
 
 # /etc/fstab must exist and not be empty: cups tests print it with lp,
 # and lp refuses an empty file ("No file in print request")

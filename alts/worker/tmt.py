@@ -27,6 +27,7 @@ __all__ = [
     'extract_step_errors',
     'TmtSkipRules',
     'exclude_from_discover',
+    'find_conflicting_variants',
     'find_internal_plans',
     'get_tmt_test_key',
     'plan_discover_phases',
@@ -59,6 +60,11 @@ TMT_WORK_DIR = '/var/tmp/tmt'
 TMT_TESTS_DIR = '/var/tmp/tmt-tests'
 # Where CentOS CI puts the RPMs of the build, tests look for them there
 TEST_ARTIFACTS_DIR = '/var/share/test-artifacts'
+
+# "package A from @commandline conflicts with B provided by C from ..."
+DNF_CONFLICT_RE = re.compile(
+    r'package (\S+) from \S+ conflicts with .+? provided by (\S+) from ',
+)
 
 # D-20: warn doesn't fail the task, it's shown separately
 SUCCESS_OUTCOMES = frozenset(('pass', 'info', 'warn'))
@@ -398,6 +404,32 @@ def _iter_strings(data: Any) -> Iterable[str]:
     elif isinstance(data, (list, tuple)):
         for value in data:
             yield from _iter_strings(value)
+
+
+def find_conflicting_variants(
+    dnf_output: str,
+    packages: Iterable[str],
+) -> Dict[str, str]:
+    """
+    Packages of a build that dnf can't install because of another package
+    of the same build, by name: {variant: package it conflicts with}.
+
+    Such a pair is a package and its variant, brltty and brltty-minimal,
+    coreutils and coreutils-single: the variant has the name of the
+    package with a suffix. Other pairs are not in the result, there is
+    no telling which of the two the tests are for.
+
+    packages are the names of all packages of the build.
+    """
+    names = set(packages)
+    variants = {}
+    for match in DNF_CONFLICT_RE.finditer(dnf_output):
+        first, second = sorted(
+            (nevra.rsplit('-', 2)[0] for nevra in match.groups()), key=len,
+        )
+        if {first, second} <= names and second.startswith(f'{first}-'):
+            variants[second] = first
+    return variants
 
 
 def find_internal_plans(

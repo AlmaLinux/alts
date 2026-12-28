@@ -20,6 +20,10 @@ resource "docker_container" "${container_name}" {
   tmpfs = {
     "/run" = ""
     "/run/lock" = ""
+% if dnf_cache_in_tmpfs:
+    # See DockerRunner.dnf_cache_in_tmpfs
+    "/var/cache/dnf" = "mode=0755"
+% endif
   }
   env = [
 % if http_proxy:
