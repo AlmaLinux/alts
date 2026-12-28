@@ -1,4 +1,21 @@
 ---
+# Docker networks are IPv4 only by default: eth0 has no IPv6, but lo has
+# ::1 and /etc/hosts gives it to localhost. A server on the first address
+# of localhost listens on ::1 then, and a client with AI_ADDRCONFIG gets
+# only 127.0.0.1 and is refused (vim tests). ::1 itself stays, services
+# like memcached listen on it by default. /etc/hosts is a bind mount: it
+# can be written, but not replaced
+- name: Resolve localhost to 127.0.0.1 only (init containers)
+  shell: |
+    hosts=$(sed -E '/^::1[[:space:]]/s/[[:space:]]+localhost([[:space:]]|$)/\1/' /etc/hosts)
+    if [ "$hosts" != "$(cat /etc/hosts)" ]; then
+      printf '%s\n' "$hosts" > /etc/hosts
+      echo changed
+    fi
+  register: localhost_ipv4_only
+  changed_when: "'changed' in localhost_ipv4_only.stdout"
+  when: init_container | bool
+
 # Docker environments are AlmaLinux init containers, systemd is PID 1
 # (D-21, ALTS-11): let it finish booting before dnf and the tests
 - name: Wait for systemd to start (init containers)

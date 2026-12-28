@@ -184,6 +184,41 @@ def test_tmt_extra_packages():
 
 
 @pytest.mark.parametrize(
+    'ipv6_line, expected_line',
+    [
+        pytest.param(
+            '::1\tlocalhost ip6-localhost ip6-loopback\n',
+            '::1 ip6-localhost ip6-loopback\n',
+            id='docker',
+        ),
+        pytest.param('::1 ip6-localhost localhost\n', '::1 ip6-localhost\n', id='last'),
+        pytest.param('::1 ip6-localhost\n', '::1 ip6-localhost\n', id='nothing-to-do'),
+        pytest.param('', '', id='no-ipv6'),
+    ],
+)
+def test_localhost_is_ipv4_only(tmp_path: Path, ipv6_line: str, expected_line: str):
+    """
+    localhost loses ::1, the other names and addresses stay; the file is
+    written in place, Docker mounts it into the container.
+    """
+    task = get_task('Resolve localhost to 127.0.0.1 only (init containers)')
+    assert task['when'] == 'init_container | bool'
+    content = '127.0.0.1\tlocalhost\n{}ff02::1\tip6-allnodes\n172.17.0.2\tc0ffee\n'
+    hosts = Path(tmp_path, 'hosts')
+    hosts.write_text(content.format(ipv6_line))
+    inode = hosts.stat().st_ino
+    stdout = subprocess.run(
+        ['sh', '-c', task['shell'].replace('/etc/hosts', str(hosts))],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    assert hosts.read_text() == content.format(expected_line)
+    assert hosts.stat().st_ino == inode
+    assert ('changed' in stdout) == (ipv6_line != expected_line)
+
+
+@pytest.mark.parametrize(
     'content, expected',
     [
         pytest.param(None, 'comment', id='missing'),
