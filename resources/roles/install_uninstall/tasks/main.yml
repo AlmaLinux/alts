@@ -24,7 +24,8 @@
     is_ea_apache24_mod_http2: "{{ pkg_name.startswith('ea-apache24-mod_http2') }}"
     is_nginx_mod_http_geoip2: "{{ pkg_name.startswith('nginx-mod-http-geoip2') }}"
     dnf_args: "{{ default_dnf_args | combine(extra_dnf_args) }}"
-    force_install: "{{ force_install_pkgs | select('in', pkg_name) | list | length > 0 }}"
+    force_install: "{{ (force_install_pkgs + force_install_with_deps_pkgs) | select('in', pkg_name) | list | length > 0 }}"
+    force_install_deps: "{{ force_install_with_deps_pkgs | select('in', pkg_name) | list | length > 0 }}"
     apt_args:
       allow_unauthenticated: true
   vars:
@@ -248,6 +249,29 @@
     - name: Install downloaded RPM bypassing conflicts
       ansible.builtin.shell:
         cmd: "rpm -i --nodeps --force /tmp/force_install/*.rpm"
+
+    # --nodeps skips all dependencies, so shared libraries required by the
+    # package may be missing. Install the dependencies that repos can resolve;
+    # unresolvable ones are not listed by "repoquery --resolve".
+    # Already installed packages are filtered out, because "yum install" would
+    # update them. repoquery exits with 0 and an empty output on a repo error,
+    # so a transient error in stderr fails the attempt and triggers a retry.
+    - name: Install available dependencies of force-installed RPM
+      when: force_install_deps | bool
+      ansible.builtin.shell:
+        cmd: >-
+          {{ 'repoquery' if el_major_version | int <= 7 else 'dnf repoquery' }}
+          --requires --resolve --qf '%{name}' {{ pkg_name }}
+          | sort -u
+          | while read -r dep; do rpm -q "$dep" > /dev/null 2>&1 || echo "$dep"; done
+          | xargs -r {{ 'yum' if el_major_version | int <= 7 else 'dnf' }} -y install --skip-broken
+      register: pkg_mgr_result
+      failed_when: >-
+        pkg_mgr_result.rc != 0 or
+        pkg_mgr_result.stderr is search(pkg_mgr_transient_error_re)
+      until: pkg_mgr_retry_done | bool
+      retries: "{{ pkg_mgr_retries }}"
+      delay: "{{ pkg_mgr_retry_delay }}"
 
     - name: Clean up downloaded RPMs
       ansible.builtin.file:
