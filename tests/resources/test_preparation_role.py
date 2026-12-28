@@ -5,9 +5,11 @@ init container gets besides tmt itself.
 
 import subprocess
 from pathlib import Path
+from typing import Any
 
 import pytest
 import yaml
+from jinja2.nativetypes import NativeEnvironment
 
 from alts.worker import RESOURCES_DIR
 
@@ -21,6 +23,149 @@ def load_yaml(*parts: str):
 def get_task(name: str) -> dict:
     tasks = load_yaml('tasks', 'rhel.yml')
     return next(task for task in tasks if task.get('name') == name)
+
+
+def get_yum_transactions(
+    major_version: str,
+    userspace_architecture: str,
+    tmt: bool = False,
+) -> list[dict[str, Any]]:
+    """
+    Goes through rhel.yml with the facts of an x86_64 kernel and returns
+    the yum tasks that would run: their packages and enabled repositories.
+    Stops at a fail task and returns it as {'fail': message}.
+    """
+    env = NativeEnvironment()
+    env.filters['bool'] = lambda value: str(value).lower() in (
+        'true',
+        'yes',
+        'on',
+        '1',
+    )
+    variables = {
+        **load_yaml('defaults', 'main.yml'),
+        'ansible_facts': {
+            'os_family': 'RedHat',
+            'distribution': 'AlmaLinux',
+            'distribution_major_version': major_version,
+            'architecture': 'x86_64',
+            'userspace_architecture': userspace_architecture,
+        },
+        'ansible_distribution_file_variety': 'RedHat',
+        'epel_release_url': 'https://example.org/epel-release.noarch.rpm',
+        'init_container': True,
+        'pytest_is_needed': not tmt,
+        'tmt_is_needed': tmt,
+        'yum_conf_stat': {'stat': {}},
+    }
+    transactions = []
+
+    def render(value):
+        if isinstance(value, list):
+            return [render(item) for item in value]
+        if isinstance(value, str) and '{{' in value:
+            return env.from_string(value).render(variables)
+        return value
+
+    def is_true(conditions) -> bool:
+        if not isinstance(conditions, list):
+            conditions = [conditions]
+        return all(
+            env.compile_expression(str(condition))(variables)
+            for condition in conditions
+        )
+
+    def run(tasks) -> bool:
+        for task in tasks:
+            if not is_true(task.get('when', True)):
+                continue
+            for key, value in task.get('vars', {}).items():
+                variables[key] = render(value)
+            if 'block' in task and run(task['block']):
+                return True
+            for key, value in task.get('set_fact', {}).items():
+                variables[key] = render(value)
+            if 'fail' in task:
+                transactions.append({'fail': render(task['fail']['msg'])})
+                return True
+            if 'yum' in task:
+                names = render(task['yum']['name'])
+                repos = render(task['yum'].get('enablerepo', []))
+                transactions.append({
+                    'names': names if isinstance(names, list) else [names],
+                    'repos': repos if isinstance(repos, list) else [repos],
+                })
+        return False
+
+    run(load_yaml('tasks', 'rhel.yml'))
+    return transactions
+
+
+@pytest.mark.parametrize('userspace', ['i386', 'i686'])
+@pytest.mark.parametrize('major_version', ['7', '8', '9', '10'])
+def test_no_epel_on_i686(major_version: str, userspace: str):
+    """
+    There is no EPEL for i686: neither epel-release nor packages only
+    EPEL has are installed, though the kernel of the container is x86_64.
+    """
+    transactions = get_yum_transactions(major_version, userspace)
+    assert all(item['repos'] == [] for item in transactions)
+    names = [name for item in transactions for name in item['names']]
+    assert not [name for name in names if 'epel-release' in name]
+    assert not {
+        'ansible',
+        'ansible-collection-ansible-posix',
+        'ansible-collection-community-general',
+        'bats',
+        'tmt',
+        'beakerlib',
+    } & set(names)
+    assert {'file', 'iproute', 'procps-ng'} <= set(names)
+    # AppStream 8 has no ansible-core for i686
+    assert ('ansible-core' in names) == (major_version in ('9', '10'))
+    assert ('python3-pip' in names) == (major_version != '7')
+
+
+@pytest.mark.parametrize('major_version', ['8', '9', '10'])
+def test_no_tmt_on_i686(major_version: str):
+    transactions = get_yum_transactions(major_version, 'i386', tmt=True)
+    assert len(transactions) == 1
+    assert 'not supported on i686' in transactions[0]['fail']
+
+
+@pytest.mark.parametrize('tmt', [False, True])
+@pytest.mark.parametrize('major_version', ['8', '9', '10'])
+def test_epel_on_x86_64(major_version: str, tmt: bool):
+    transactions = get_yum_transactions(major_version, 'x86_64', tmt=tmt)
+    assert transactions[0] == {'names': ['epel-release'], 'repos': []}
+    from_epel = [
+        name
+        for item in transactions
+        if item['repos'] == ['epel']
+        for name in item['names']
+    ]
+    assert 'bats' in from_epel
+    if tmt:
+        assert {'tmt', 'beakerlib'} <= set(from_epel)
+    elif major_version == '10':
+        assert 'ansible-collection-community-general' in from_epel
+    else:
+        assert 'ansible' in from_epel
+
+
+def test_bats_from_archive_on_i686():
+    """
+    bats of i686 is the pinned release with a checksum; the environment
+    is usable without it.
+    """
+    task = get_task(
+        'Install bats from the release archive (i686, 8 and higher)'
+    )
+    assert 'userspace_x32 | bool' in task['when']
+    assert task['ignore_errors'] is True
+    assert "echo '{{ bats_archive_sha256 }}  bats.tar.gz'" in task['shell']
+    assert 'sha256sum -c -' in task['shell']
+    assert len(load_yaml('defaults', 'main.yml')['bats_archive_sha256']) == 64
 
 
 def test_tmt_extra_packages():
