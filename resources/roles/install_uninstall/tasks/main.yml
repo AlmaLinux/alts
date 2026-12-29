@@ -165,6 +165,35 @@
   tags:
     - install_package
 
+# A test box for CloudLinux 7 also has the CentOS 7 repos, and CentOS's last
+# grub2 (2.02-0.87.0.2.el7.centos.14) ranks above ours (2.02-0.87.el7_9.14...).
+# The grub2 packages require each other partly as "=" and partly as ">=", so yum
+# takes CentOS's grub2-tools-minimal for the ">=" and then fails on the "=" ones.
+# The downgrade above does not help when no grub2 package is installed yet.
+- name: Find CentOS 7 repo files that offer newer grub2 packages
+  ansible.builtin.find:
+    paths: /etc/yum.repos.d
+    patterns:
+      - "centos-7-*.repo"
+  register: centos_7_repo_files
+  when:
+    - ansible_facts.os_family == 'RedHat'
+    - ansible_facts.distribution_major_version == '7'
+    - pkg_name.startswith('grub2')
+    - "'.cloudlinux.' in pkg_version"
+  tags:
+    - install_package
+
+- name: Exclude grub2 packages of the CentOS 7 repos for CloudLinux 7 builds
+  community.general.ini_file:
+    path: "{{ item.path }}"
+    section: "{{ item.path | basename | regex_replace('\\.repo$', '') }}"
+    option: exclude
+    value: "grub2*"
+  loop: "{{ centos_7_repo_files.files | default([]) }}"
+  tags:
+    - install_package
+
 - name: Find build system repo files
   ansible.builtin.find:
     paths: /etc/yum.repos.d
